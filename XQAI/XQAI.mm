@@ -128,6 +128,7 @@ static CFTimeInterval gLastDragEnd = 0;
 static NSString *gLastFEN = nil;
 static int gDepth = 18;
 static BOOL gAnalyzing = NO;
+static BOOL gEngineSeen = NO;
 static UILabel *gWinValue;
 static UILabel *gBestValue;
 static UILabel *gDepthValue;
@@ -576,7 +577,7 @@ static void XQBuildUIAttempt(void) {
         an.layer.borderColor = XRGB(0, 210, 255, 0.45).CGColor;
         [an setTitleColor:XRGB(190, 245, 255, 1) forState:UIControlStateNormal];
         [an addTarget:gHub action:@selector(btnAnalyze) forControlEvents:UIControlEventTouchUpInside];
-        UIButton *te = XQCapsuleButton(@"测试引擎", 12 + bw2 + 10, by2, bw2, 30);
+        UIButton *te = XQCapsuleButton(@"开局试算", 12 + bw2 + 10, by2, bw2, 30);
         [te addTarget:gHub action:@selector(btnTestEngine) forControlEvents:UIControlEventTouchUpInside];
         [panel.contentView addSubview:an];
         [panel.contentView addSubview:te];
@@ -775,84 +776,110 @@ static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString
     });
 }
 
+static void XQMark(NSString *step) {
+    [[NSUserDefaults standardUserDefaults] setObject:step forKey:@"xq_last_step"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    XQLog(@"[AI] %@", step);
+}
+
 static void XQAnalyze(NSString *fen, int depth) {
     if (gAnalyzing) {
         XQLog(@"[AI] 上一轮还没结束");
         return;
     }
+    if (!gEngineSeen) {
+        XQLog(@"[AI] 游戏引擎还没启动：先进入一局，等出现 [FEN] 再点分析");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gWinValue) gWinValue.text = @"未就绪";
+            if (gBestValue) gBestValue.text = @"先进对局";
+        });
+        return;
+    }
     if (!fen.length) fen = XQStartFEN();
     gAnalyzing = YES;
+    XQMark(@"1/5 准备分析");
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gWinValue) gWinValue.text = @"…";
-        if (gBestValue) gBestValue.text = @"thinking";
+        @autoreleasepool {
+            if (gWinValue) gWinValue.text = @"…";
+            if (gBestValue) gBestValue.text = @"thinking";
+            Class cls = NSClassFromString(@"IosPikafish");
+            if (!cls) {
+                XQLog(@"[AI] IosPikafish 不存在");
+                gAnalyzing = NO;
+                return;
+            }
+            typedef void (*XQS2)(id, SEL, int, NSString *);
+            [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
+            XQMark(@"2/5 engineRun position");
+            ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0,
+                                 [NSString stringWithFormat:@"position fen %@", fen]);
+            XQMark(@"3/5 engineRun go depth");
+            ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0,
+                                 [NSString stringWithFormat:@"go depth %d", depth]);
+            [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
+            XQMark(@"4/5 等待引擎输出");
+
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
+                    Class c2 = NSClassFromString(@"IosPikafish");
+                    typedef NSString *(*XQS0)(id, SEL);
+                    NSDate *t0 = [NSDate date];
+                    int cp = 0, mate = 0, lastDepth = 0;
+                    NSString *best = nil;
+                    int drain = 0;
+                    for (int i = 0; i < 1200; i++) {
+                        if ([t0 timeIntervalSinceNow] < -25.0) break;
+                        NSString *line = ((XQS0)objc_msgSend)(c2, NSSelectorFromString(@"getReply"));
+                        if (!line.length) {
+                            [NSThread sleepForTimeInterval:0.008];
+                            continue;
+                        }
+                        if (best.length) {
+                            if (++drain > 40) break;
+                            continue;
+                        }
+                        if ([line hasPrefix:@"info"]) {
+                            NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                            for (NSUInteger k = 0; k + 1 < t.count; k++) {
+                                if ([t[k] isEqualToString:@"depth"]) {
+                                    lastDepth = [t[k + 1] intValue];
+                                } else if ([t[k] isEqualToString:@"score"] && k + 2 < t.count) {
+                                    if ([t[k + 1] isEqualToString:@"cp"]) {
+                                        cp = [t[k + 2] intValue];
+                                        mate = 0;
+                                    } else if ([t[k + 1] isEqualToString:@"mate"]) {
+                                        mate = [t[k + 2] intValue];
+                                    }
+                                }
+                            }
+                        } else if ([line hasPrefix:@"bestmove"]) {
+                            NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                            if (t.count > 1) best = t[1];
+                        }
+                    }
+                    [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
+                    gAnalyzing = NO;
+                    XQMark(@"5/5 输出结束");
+                    if (best.length) {
+                        XQPresentResult(fen, lastDepth > 0 ? lastDepth : depth, cp, mate, best);
+                    } else {
+                        XQLog(@"[AI] 25 秒内没有 bestmove");
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (gBestValue) gBestValue.text = @"无输出";
+                        });
+                    }
+                }
+            });
+        }
     });
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (gAnalyzing) {
             gAnalyzing = NO;
-            XQLog(@"[AI] 30s 超时复位，可再次点击分析");
-        }
-    });
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
-        NSDate *t0 = [NSDate date];
-        Class cls = NSClassFromString(@"IosPikafish");
-        if (!cls) {
-            XQLog(@"[AI] IosPikafish 不存在");
-            [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
-            gAnalyzing = NO;
-            return;
-        }
-
-        typedef void (*XQS1)(id, SEL, int);
-        typedef void (*XQS2)(id, SEL, int, NSString *);
-        typedef NSString *(*XQS0)(id, SEL);
-
-        ((XQS1)objc_msgSend)(cls, NSSelectorFromString(@"startEngine:"), 2);
-        ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 1,
-                             [NSString stringWithFormat:@"position fen %@", fen]);
-        ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 1,
-                             [NSString stringWithFormat:@"go depth %d", depth]);
-
-        int cp = 0, mate = 0, lastDepth = 0;
-        NSString *best = nil;
-        for (int i = 0; i < 900; i++) {
-            if ([t0 timeIntervalSinceNow] < -28.0) break;
-            NSString *line = ((XQS0)objc_msgSend)(cls, NSSelectorFromString(@"getReply"));
-            if (!line.length) {
-                [NSThread sleepForTimeInterval:0.008];
-                continue;
-            }
-            if ([line hasPrefix:@"info"]) {
-                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
-                for (NSUInteger k = 0; k + 1 < t.count; k++) {
-                    if ([t[k] isEqualToString:@"depth"]) {
-                        lastDepth = [t[k + 1] intValue];
-                    } else if ([t[k] isEqualToString:@"score"] && k + 2 < t.count) {
-                        if ([t[k + 1] isEqualToString:@"cp"]) {
-                            cp = [t[k + 2] intValue];
-                            mate = 0;
-                        } else if ([t[k + 1] isEqualToString:@"mate"]) {
-                            mate = [t[k + 2] intValue];
-                        }
-                    }
-                }
-            } else if ([line hasPrefix:@"bestmove"]) {
-                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
-                if (t.count > 1) best = t[1];
-                break;
-            }
-        }
-
-        [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
-        gAnalyzing = NO;
-        if (best.length) {
-            XQPresentResult(fen, lastDepth > 0 ? lastDepth : depth, cp, mate, best);
-        } else {
-            XQLog(@"[AI] 引擎无输出（槽位 1 可能未就绪）");
+            XQLog(@"[AI] 32s 兜底复位");
         }
     });
 }
@@ -885,12 +912,16 @@ static char XQRetChar(Method m) {
 }
 
 static uint64_t XQHookStartEngine(id self, SEL _cmd, uint64_t a1) {
-    if (!XQIsAICall()) XQLog(@"HOOK +startEngine:(%c) %@", gTStartEngine, XQDescribe(gTStartEngine, a1));
+    if (!XQIsAICall()) {
+        XQLog(@"HOOK +startEngine:(%c) %@", gTStartEngine, XQDescribe(gTStartEngine, a1));
+        gEngineSeen = YES;
+    }
     return ((uint64_t (*)(id, SEL, uint64_t))gOrigStartEngine)(self, _cmd, a1);
 }
 
 static uint64_t XQHookEngineRun(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
     if (!XQIsAICall()) {
+        gEngineSeen = YES;
         XQLog(@"HOOK +engineRun:(%c) %@  |  (%c) %@",
               gTEngineRun1, XQDescribe(gTEngineRun1, a1),
               gTEngineRun2, XQDescribe(gTEngineRun2, a2));
@@ -1061,8 +1092,14 @@ static void XQEntry(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         XQBuildUI();
-        XQLog(@"XQAI v2 启动 · 引擎侦察");
+        XQLog(@"XQAI v3 启动 · 引擎分析");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
+        NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
+        if (last.length) {
+            XQLog(@"[上次运行停在] %@", last);
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"xq_last_step"];
+            [[NSUserDefaults standardUserDefaults] synchronize];
+        }
         XQLog(@"如引擎已初始化，下面会逐条打印 IosPikafish 的签名与真实调用");
         XQInstallPikafishHooks();
     });
