@@ -1,0 +1,38 @@
+name: build-dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "XQAI/**"
+      - ".github/workflows/build-dylib.yml"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -dynamiclib \
+            -fobjc-arc \
+            -isysroot "$SDK" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework JavaScriptCore \
+            -install_name @executable_path/Frameworks/libXQAI.dylib \
+            -o libXQAI.dylib XQAI/XQAI.mm
+          codesign -f -s - libXQAI.dylib || true
+          file libXQAI.dylib
+          ls -lh libXQAI.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libXQAI
+          path: libXQAI.dylib
