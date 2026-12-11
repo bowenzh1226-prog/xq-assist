@@ -26,6 +26,8 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework JavaScriptCore \
+            -framework CoreGraphics \
+            -framework QuartzCore \
             -install_name @executable_path/Frameworks/libXQAI.dylib \
             -o libXQAI.dylib XQAI/XQAI.mm
           codesign -f -s - libXQAI.dylib || true
