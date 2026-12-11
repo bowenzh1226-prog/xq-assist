@@ -11,8 +11,6 @@ on:
         description: "App Group ID，留空则自动用 group.<bundle_prefix>"
         required: false
         default: ""
-  push:
-    branches: [main, master]
 
 jobs:
   build:
