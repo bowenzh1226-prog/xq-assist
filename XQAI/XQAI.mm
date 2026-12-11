@@ -7,10 +7,12 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <string.h>
+#import <math.h>
 
 static UIColor *XRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
@@ -121,6 +123,27 @@ static UIView *gBackdrop;
 static UIView *gBox;
 static BOOL gExpanded = NO;
 static CFTimeInterval gLastDragEnd = 0;
+
+// ---- AI 分析状态
+static NSString *gLastFEN = nil;
+static int gDepth = 18;
+static BOOL gAnalyzing = NO;
+static UILabel *gWinValue;
+static UILabel *gBestValue;
+static UILabel *gDepthValue;
+static UILabel *gDepthSlider;
+static UILabel *gTurnLabel;
+static UIView *gWinTrack;
+static UIView *gWinFill;
+
+static BOOL XQIsAICall(void) {
+    return [[[NSThread currentThread] threadDictionary][@"xqai"] boolValue];
+}
+
+static void XQAnalyze(NSString *fen, int depth);
+static NSString *XQStartFEN(void);
+static NSString *XQExtractFEN(NSString *cmd);
+static void XQUpdateFEN(NSString *fen);
 
 @interface XQHub : NSObject
 @end
@@ -283,6 +306,29 @@ static void XQSetExpanded(BOOL on) {
     XQSetExpanded(NO);
 }
 
+- (void)depthChanged:(UISlider *)s {
+    gDepth = (int)lroundf(s.value);
+    NSString *v = [NSString stringWithFormat:@"%d", gDepth];
+    if (gDepthValue) gDepthValue.text = v;
+    if (gDepthSlider) gDepthSlider.text = v;
+}
+
+- (void)btnAnalyze {
+    NSString *fen = gLastFEN;
+    if (!fen.length) {
+        XQLog(@"[AI] 还没截获棋盘命令，先用开局 FEN");
+        fen = XQStartFEN();
+    } else {
+        XQLog(@"[AI] 分析局面 %@", fen);
+    }
+    XQAnalyze(fen, gDepth);
+}
+
+- (void)btnTestEngine {
+    XQLog(@"[AI] 测试引擎 · 开局 FEN · depth 12");
+    XQAnalyze(XQStartFEN(), 12);
+}
+
 @end
 
 static UIButton *XQCapsuleButton(NSString *title, CGFloat x, CGFloat y, CGFloat w, CGFloat h) {
@@ -344,7 +390,7 @@ static void XQBuildUIAttempt(void) {
 
         // ---- 面板
         CGFloat pw = MIN(W - 28, 430);
-        CGFloat ph = MIN(H * 0.56, 580);
+        CGFloat ph = MIN(H * 0.64, 660);
         CGFloat px = (W - pw) / 2.0;
         CGFloat py = (H - ph) / 2.0 - 24;
 
@@ -412,8 +458,80 @@ static void XQBuildUIAttempt(void) {
         [close addTarget:gHub action:@selector(btnClose) forControlEvents:UIControlEventTouchUpInside];
         [panel.contentView addSubview:close];
 
-        CGFloat tvTop = 52;
-        CGFloat tvH = ph - tvTop - 48;
+        CGFloat cw = pw - 24;
+
+        // ---- 结果卡片
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(12, 50, cw, 86)];
+        card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.055];
+        card.layer.cornerRadius = 14;
+        card.layer.borderWidth = 0.5;
+        card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.12].CGColor;
+        [panel.contentView addSubview:card];
+
+        UILabel *cap1 = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, 90, 13)];
+        cap1.text = @"红方胜率";
+        cap1.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold];
+        cap1.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        [card addSubview:cap1];
+
+        UILabel *win = [[UILabel alloc] initWithFrame:CGRectMake(12, 21, 112, 34)];
+        win.text = @"--";
+        win.font = [UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightHeavy];
+        win.textColor = XRGB(0, 232, 255, 1);
+        [card addSubview:win];
+        gWinValue = win;
+
+        UILabel *cap2 = [[UILabel alloc] initWithFrame:CGRectMake(128, 8, 90, 13)];
+        cap2.text = @"最佳着法";
+        cap2.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold];
+        cap2.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        [card addSubview:cap2];
+
+        UILabel *best = [[UILabel alloc] initWithFrame:CGRectMake(128, 23, 96, 20)];
+        best.text = @"--";
+        best.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightSemibold];
+        best.textColor = [UIColor colorWithWhite:1 alpha:0.95];
+        [card addSubview:best];
+        gBestValue = best;
+
+        UILabel *cap3 = [[UILabel alloc] initWithFrame:CGRectMake(cw - 54, 8, 42, 13)];
+        cap3.text = @"深度";
+        cap3.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightSemibold];
+        cap3.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        cap3.textAlignment = NSTextAlignmentRight;
+        [card addSubview:cap3];
+
+        UILabel *dep = [[UILabel alloc] initWithFrame:CGRectMake(cw - 54, 21, 42, 20)];
+        dep.text = [NSString stringWithFormat:@"%d", gDepth];
+        dep.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+        dep.textColor = XRGB(160, 255, 210, 1);
+        dep.textAlignment = NSTextAlignmentRight;
+        [card addSubview:dep];
+        gDepthValue = dep;
+
+        UILabel *turn = [[UILabel alloc] initWithFrame:CGRectMake(cw - 64, 45, 52, 12)];
+        turn.text = @"待截获";
+        turn.font = [UIFont systemFontOfSize:8.5 weight:UIFontWeightMedium];
+        turn.textColor = [UIColor colorWithWhite:1 alpha:0.4];
+        turn.textAlignment = NSTextAlignmentRight;
+        [card addSubview:turn];
+        gTurnLabel = turn;
+
+        UIView *track = [[UIView alloc] initWithFrame:CGRectMake(12, 66, cw - 24, 6)];
+        track.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+        track.layer.cornerRadius = 3;
+        track.clipsToBounds = YES;
+        [card addSubview:track];
+
+        UIView *fill = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 2, 6)];
+        fill.backgroundColor = XRGB(255, 88, 96, 1);
+        [track addSubview:fill];
+        gWinTrack = track;
+        gWinFill = fill;
+
+        // ---- 日志
+        CGFloat tvTop = 144;
+        CGFloat tvH = ph - tvTop - 118;
         UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(12, tvTop, pw - 24, tvH)];
         tv.backgroundColor = [UIColor colorWithWhite:0 alpha:0.42];
         tv.layer.cornerRadius = 14;
@@ -425,7 +543,46 @@ static void XQBuildUIAttempt(void) {
         [panel.contentView addSubview:tv];
         gLogView = tv;
 
-        CGFloat by = ph - 38;
+        // ---- 深度滑条
+        UILabel *dCap = [[UILabel alloc] initWithFrame:CGRectMake(14, ph - 111, 30, 16)];
+        dCap.text = @"深度";
+        dCap.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
+        dCap.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        [panel.contentView addSubview:dCap];
+
+        UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(44, ph - 114, pw - 100, 22)];
+        sl.minimumValue = 8;
+        sl.maximumValue = 30;
+        sl.value = (float)gDepth;
+        sl.minimumTrackTintColor = XRGB(0, 220, 255, 1);
+        sl.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.14];
+        sl.thumbTintColor = XRGB(235, 255, 250, 1);
+        [sl addTarget:gHub action:@selector(depthChanged:) forControlEvents:UIControlEventValueChanged];
+        [panel.contentView addSubview:sl];
+
+        UILabel *dV = [[UILabel alloc] initWithFrame:CGRectMake(pw - 54, ph - 111, 42, 16)];
+        dV.text = [NSString stringWithFormat:@"%d", gDepth];
+        dV.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
+        dV.textColor = XRGB(0, 232, 255, 1);
+        dV.textAlignment = NSTextAlignmentRight;
+        [panel.contentView addSubview:dV];
+        gDepthSlider = dV;
+
+        // ---- 功能按钮
+        CGFloat by2 = ph - 78;
+        CGFloat bw2 = (pw - 24 - 10) / 2.0;
+        UIButton *an = XQCapsuleButton(@"AI 分析", 12, by2, bw2, 30);
+        an.backgroundColor = XRGB(0, 190, 255, 0.22);
+        an.layer.borderColor = XRGB(0, 210, 255, 0.45).CGColor;
+        [an setTitleColor:XRGB(190, 245, 255, 1) forState:UIControlStateNormal];
+        [an addTarget:gHub action:@selector(btnAnalyze) forControlEvents:UIControlEventTouchUpInside];
+        UIButton *te = XQCapsuleButton(@"测试引擎", 12 + bw2 + 10, by2, bw2, 30);
+        [te addTarget:gHub action:@selector(btnTestEngine) forControlEvents:UIControlEventTouchUpInside];
+        [panel.contentView addSubview:an];
+        [panel.contentView addSubview:te];
+
+        // ---- 底部操作
+        CGFloat by = ph - 40;
         CGFloat bw = (pw - 28 - 16) / 3.0;
         UIButton *b1 = XQCapsuleButton(@"复制日志", 12, by, bw, 28);
         UIButton *b2 = XQCapsuleButton(@"清空", 12 + bw + 8, by, bw, 28);
@@ -545,6 +702,161 @@ static NSString *XQDescribe(char type, uint64_t v) {
     }
 }
 
+// ---------------------------------------------------------------- FEN / 引擎分析
+
+static NSString *XQStartFEN(void) {
+    return @"rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1";
+}
+
+static NSString *XQExtractFEN(NSString *cmd) {
+    if (![cmd isKindOfClass:NSString.class]) return nil;
+    NSRange r = [cmd rangeOfString:@"position fen "];
+    if (r.location == NSNotFound) return nil;
+    NSString *rest = [cmd substringFromIndex:NSMaxRange(r)];
+    NSRange mv = [rest rangeOfString:@" moves "];
+    if (mv.location != NSNotFound) rest = [rest substringToIndex:mv.location];
+    NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
+    if (parts.count < 4) return nil;
+    NSUInteger n = MIN(parts.count, (NSUInteger)6);
+    return [[parts subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@" "];
+}
+
+static void XQUpdateFEN(NSString *fen) {
+    if (!fen.length) return;
+    XQLog(@"[FEN] %@", fen);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        gLastFEN = [fen copy];
+        if (gTurnLabel) {
+            NSArray<NSString *> *p = [fen componentsSeparatedByString:@" "];
+            BOOL red = (p.count > 1 && [p[1] isEqualToString:@"w"]);
+            gTurnLabel.text = red ? @"红方走" : @"黑方走";
+            gTurnLabel.textColor = red ? XRGB(255, 120, 120, 1) : XRGB(190, 205, 220, 1);
+        }
+    });
+}
+
+static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString *best) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray<NSString *> *p = [fen componentsSeparatedByString:@" "];
+        BOOL redTurn = !(p.count > 1 && [p[1] isEqualToString:@"b"]);
+        int redCp = redTurn ? cp : -cp;
+        int redMate = redTurn ? mate : -mate;
+
+        double win;
+        if (redMate != 0) {
+            win = redMate > 0 ? 1.0 : 0.0;
+        } else {
+            win = 1.0 / (1.0 + pow(10.0, -(double)redCp / 400.0));
+            if (win < 0.0) win = 0.0;
+            if (win > 1.0) win = 1.0;
+        }
+
+        if (gWinValue) gWinValue.text = [NSString stringWithFormat:@"%.1f%%", win * 100.0];
+        if (gBestValue) gBestValue.text = best.length ? best : @"--";
+        if (gDepthValue) gDepthValue.text = [NSString stringWithFormat:@"%d", depth];
+        if (gTurnLabel) {
+            gTurnLabel.text = redTurn ? @"红方走" : @"黑方走";
+            gTurnLabel.textColor = redTurn ? XRGB(255, 120, 120, 1) : XRGB(190, 205, 220, 1);
+        }
+        if (gWinTrack && gWinFill) {
+            CGFloat total = gWinTrack.bounds.size.width;
+            CGRect f = gWinFill.frame;
+            f.size.width = MAX(2.0, total * win);
+            [UIView animateWithDuration:0.45 delay:0
+                 usingSpringWithDamping:0.8 initialSpringVelocity:0.3
+                                options:UIViewAnimationOptionCurveEaseOut animations:^{
+                gWinFill.frame = f;
+            } completion:nil];
+        }
+
+        NSString *tag = redMate > 0 ? @"必杀" : (redMate < 0 ? @"被将死" : @"");
+        XQLog(@"[AI] 深度 %d · cp %d · mate %d %@ · 最佳 %@ · 红方胜率 %.1f%%",
+              depth, redCp, redMate, tag, best ?: @"--", win * 100.0);
+    });
+}
+
+static void XQAnalyze(NSString *fen, int depth) {
+    if (gAnalyzing) {
+        XQLog(@"[AI] 上一轮还没结束");
+        return;
+    }
+    if (!fen.length) fen = XQStartFEN();
+    gAnalyzing = YES;
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gWinValue) gWinValue.text = @"…";
+        if (gBestValue) gBestValue.text = @"thinking";
+    });
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (gAnalyzing) {
+            gAnalyzing = NO;
+            XQLog(@"[AI] 30s 超时复位，可再次点击分析");
+        }
+    });
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
+        NSDate *t0 = [NSDate date];
+        Class cls = NSClassFromString(@"IosPikafish");
+        if (!cls) {
+            XQLog(@"[AI] IosPikafish 不存在");
+            [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
+            gAnalyzing = NO;
+            return;
+        }
+
+        typedef void (*XQS1)(id, SEL, int);
+        typedef void (*XQS2)(id, SEL, int, NSString *);
+        typedef NSString *(*XQS0)(id, SEL);
+
+        ((XQS1)objc_msgSend)(cls, NSSelectorFromString(@"startEngine:"), 2);
+        ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 1,
+                             [NSString stringWithFormat:@"position fen %@", fen]);
+        ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 1,
+                             [NSString stringWithFormat:@"go depth %d", depth]);
+
+        int cp = 0, mate = 0, lastDepth = 0;
+        NSString *best = nil;
+        for (int i = 0; i < 900; i++) {
+            if ([t0 timeIntervalSinceNow] < -28.0) break;
+            NSString *line = ((XQS0)objc_msgSend)(cls, NSSelectorFromString(@"getReply"));
+            if (!line.length) {
+                [NSThread sleepForTimeInterval:0.008];
+                continue;
+            }
+            if ([line hasPrefix:@"info"]) {
+                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                for (NSUInteger k = 0; k + 1 < t.count; k++) {
+                    if ([t[k] isEqualToString:@"depth"]) {
+                        lastDepth = [t[k + 1] intValue];
+                    } else if ([t[k] isEqualToString:@"score"] && k + 2 < t.count) {
+                        if ([t[k + 1] isEqualToString:@"cp"]) {
+                            cp = [t[k + 2] intValue];
+                            mate = 0;
+                        } else if ([t[k + 1] isEqualToString:@"mate"]) {
+                            mate = [t[k + 2] intValue];
+                        }
+                    }
+                }
+            } else if ([line hasPrefix:@"bestmove"]) {
+                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                if (t.count > 1) best = t[1];
+                break;
+            }
+        }
+
+        [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
+        gAnalyzing = NO;
+        if (best.length) {
+            XQPresentResult(fen, lastDepth > 0 ? lastDepth : depth, cp, mate, best);
+        } else {
+            XQLog(@"[AI] 引擎无输出（槽位 1 可能未就绪）");
+        }
+    });
+}
+
 // ---------------------------------------------------------------- IosPikafish hook
 
 static IMP gOrigStartEngine;
@@ -573,25 +885,31 @@ static char XQRetChar(Method m) {
 }
 
 static uint64_t XQHookStartEngine(id self, SEL _cmd, uint64_t a1) {
-    XQLog(@"HOOK +startEngine:(%c) %@", gTStartEngine, XQDescribe(gTStartEngine, a1));
+    if (!XQIsAICall()) XQLog(@"HOOK +startEngine:(%c) %@", gTStartEngine, XQDescribe(gTStartEngine, a1));
     return ((uint64_t (*)(id, SEL, uint64_t))gOrigStartEngine)(self, _cmd, a1);
 }
 
 static uint64_t XQHookEngineRun(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
-    XQLog(@"HOOK +engineRun:(%c) %@  |  (%c) %@",
-          gTEngineRun1, XQDescribe(gTEngineRun1, a1),
-          gTEngineRun2, XQDescribe(gTEngineRun2, a2));
+    if (!XQIsAICall()) {
+        XQLog(@"HOOK +engineRun:(%c) %@  |  (%c) %@",
+              gTEngineRun1, XQDescribe(gTEngineRun1, a1),
+              gTEngineRun2, XQDescribe(gTEngineRun2, a2));
+        if (gTEngineRun2 == '@') {
+            NSString *fen = XQExtractFEN((__bridge NSString *)(void *)a2);
+            if (fen.length) XQUpdateFEN(fen);
+        }
+    }
     return ((uint64_t (*)(id, SEL, uint64_t, uint64_t))gOrigEngineRun)(self, _cmd, a1, a2);
 }
 
 static uint64_t XQHookRestart(id self, SEL _cmd, uint64_t a1) {
-    XQLog(@"HOOK +restartEngine:(%c) %@", gTRestart, XQDescribe(gTRestart, a1));
+    if (!XQIsAICall()) XQLog(@"HOOK +restartEngine:(%c) %@", gTRestart, XQDescribe(gTRestart, a1));
     return ((uint64_t (*)(id, SEL, uint64_t))gOrigRestart)(self, _cmd, a1);
 }
 
 static uint64_t XQHookGetReply(id self, SEL _cmd) {
     uint64_t r = ((uint64_t (*)(id, SEL))gOrigGetReply)(self, _cmd);
-    XQLog(@"HOOK +getReply(%c) => %@", gRGetReply, XQDescribe(gRGetReply, r));
+    if (!XQIsAICall()) XQLog(@"HOOK +getReply(%c) => %@", gRGetReply, XQDescribe(gRGetReply, r));
     return r;
 }
 
