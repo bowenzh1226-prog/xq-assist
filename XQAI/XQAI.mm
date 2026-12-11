@@ -129,6 +129,15 @@ static NSString *gLastFEN = nil;
 static int gDepth = 18;
 static BOOL gAnalyzing = NO;
 static BOOL gEngineSeen = NO;
+static CGRect gBoardRect;
+static NSString *gLastBest = nil;
+static NSString *gLastBestFEN = nil;
+static BOOL gAutoMovePending = NO;
+static BOOL gCalibrating = NO;
+static int gCalStage = 0;
+static CGPoint gCalP1;
+static UIView *gCalOverlay = nil;
+static UILabel *gCalTip = nil;
 static UILabel *gWinValue;
 static UILabel *gBestValue;
 static UILabel *gDepthValue;
@@ -142,11 +151,12 @@ static BOOL XQIsAICall(void) {
 }
 
 static void XQAnalyze(NSString *fen, int depth);
+static void XQPerformMove(NSString *uci);
 static NSString *XQStartFEN(void);
 static NSString *XQExtractFEN(NSString *cmd);
 static void XQUpdateFEN(NSString *fen);
 
-@interface XQHub : NSObject
+@interface XQHub : NSObject <UIGestureRecognizerDelegate>
 @end
 
 static XQHub *gHub;
@@ -328,6 +338,103 @@ static void XQSetExpanded(BOOL on) {
 - (void)btnTestEngine {
     XQLog(@"[AI] 测试引擎 · 开局 FEN · depth 12");
     XQAnalyze(XQStartFEN(), 12);
+}
+
+- (void)btnAutoMove {
+    if (CGRectIsEmpty(gBoardRect)) {
+        XQLog(@"[AUTO] 还没校准棋盘，先点「校准」");
+        return;
+    }
+    if (gLastBest.length && [gLastBestFEN isEqualToString:gLastFEN]) {
+        XQPerformMove(gLastBest);
+        return;
+    }
+    XQLog(@"[AUTO] 没有现成着法，先分析，出结果后自动落子");
+    gAutoMovePending = YES;
+    [self btnAnalyze];
+}
+
+- (void)btnCalibrate {
+    if (gCalibrating) return;
+    gCalibrating = YES;
+    gCalStage = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gCalOverlay) return;
+        UIView *ov = [[UIView alloc] initWithFrame:gRoot.bounds];
+        ov.backgroundColor = [UIColor colorWithWhite:0 alpha:0.25];
+        ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        UILabel *tip = [[UILabel alloc] initWithFrame:
+                        CGRectMake(0, gRoot.bounds.size.height / 2 - 70,
+                                   gRoot.bounds.size.width, 40)];
+        tip.text = @"点棋盘左上角（a 列 · 黑方底线）";
+        tip.textAlignment = NSTextAlignmentCenter;
+        tip.textColor = XRGB(0, 232, 255, 1);
+        tip.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+        tip.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [ov addSubview:tip];
+
+        UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+        cancel.frame = CGRectMake(gRoot.bounds.size.width / 2 - 40,
+                                  gRoot.bounds.size.height / 2 - 20, 80, 34);
+        [cancel setTitle:@"取消" forState:UIControlStateNormal];
+        [cancel setTitleColor:[UIColor colorWithWhite:1 alpha:0.75] forState:UIControlStateNormal];
+        cancel.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
+        cancel.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                                 UIViewAutoresizingFlexibleRightMargin;
+        [cancel addTarget:gHub action:@selector(calCancel) forControlEvents:UIControlEventTouchUpInside];
+        [ov addSubview:cancel];
+
+        UITapGestureRecognizer *t = [[UITapGestureRecognizer alloc] initWithTarget:gHub
+                                                                          action:@selector(calTap:)];
+        t.delegate = gHub;
+        [ov addGestureRecognizer:t];
+        [gRoot addSubview:ov];
+        gCalOverlay = ov;
+        gCalTip = tip;
+    });
+}
+
+- (void)calTap:(UITapGestureRecognizer *)g {
+    CGPoint p = [g locationInView:gRoot];
+    if (gCalStage == 0) {
+        gCalP1 = p;
+        gCalStage = 1;
+        if (gCalTip) gCalTip.text = @"再点棋盘右下角（i 列 · 红方底线）";
+        XQLog(@"[AUTO] 左上角 (%.0f,%.0f)", p.x, p.y);
+        return;
+    }
+    CGFloat x = MIN(gCalP1.x, p.x);
+    CGFloat y = MIN(gCalP1.y, p.y);
+    CGFloat w = fabs(p.x - gCalP1.x);
+    CGFloat h = fabs(p.y - gCalP1.y);
+    if (w < 80 || h < 80) {
+        XQLog(@"[AUTO] 两点太近，重新点左上角");
+        gCalStage = 0;
+        if (gCalTip) gCalTip.text = @"点棋盘左上角（a 列 · 黑方底线）";
+        return;
+    }
+    gBoardRect = CGRectMake(x, y, w, h);
+    XQSaveBoardRect();
+    [gCalOverlay removeFromSuperview];
+    gCalOverlay = nil;
+    gCalTip = nil;
+    gCalibrating = NO;
+    XQLog(@"[AUTO] 校准完成 x=%.0f y=%.0f w=%.0f h=%.0f", x, y, w, h);
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if ([touch.view isKindOfClass:UIButton.class]) return NO;
+    return YES;
+}
+
+- (void)calCancel {
+    [gCalOverlay removeFromSuperview];
+    gCalOverlay = nil;
+    gCalTip = nil;
+    gCalibrating = NO;
+    gCalStage = 0;
+    XQLog(@"[AUTO] 已取消校准");
 }
 
 @end
@@ -571,16 +678,25 @@ static void XQBuildUIAttempt(void) {
 
         // ---- 功能按钮
         CGFloat by2 = ph - 78;
-        CGFloat bw2 = (pw - 24 - 10) / 2.0;
-        UIButton *an = XQCapsuleButton(@"AI 分析", 12, by2, bw2, 30);
+        CGFloat bw3 = (pw - 24 - 20) / 3.0;
+        UIButton *an = XQCapsuleButton(@"AI 分析", 12, by2, bw3, 30);
         an.backgroundColor = XRGB(0, 190, 255, 0.22);
         an.layer.borderColor = XRGB(0, 210, 255, 0.45).CGColor;
         [an setTitleColor:XRGB(190, 245, 255, 1) forState:UIControlStateNormal];
         [an addTarget:gHub action:@selector(btnAnalyze) forControlEvents:UIControlEventTouchUpInside];
-        UIButton *te = XQCapsuleButton(@"开局试算", 12 + bw2 + 10, by2, bw2, 30);
-        [te addTarget:gHub action:@selector(btnTestEngine) forControlEvents:UIControlEventTouchUpInside];
+
+        UIButton *au = XQCapsuleButton(@"自动走", 12 + bw3 + 10, by2, bw3, 30);
+        au.backgroundColor = XRGB(255, 150, 40, 0.24);
+        au.layer.borderColor = XRGB(255, 170, 70, 0.50).CGColor;
+        [au setTitleColor:XRGB(255, 210, 150, 1) forState:UIControlStateNormal];
+        [au addTarget:gHub action:@selector(btnAutoMove) forControlEvents:UIControlEventTouchUpInside];
+
+        UIButton *ca = XQCapsuleButton(@"校准", 12 + (bw3 + 10) * 2, by2, bw3, 30);
+        [ca addTarget:gHub action:@selector(btnCalibrate) forControlEvents:UIControlEventTouchUpInside];
+
         [panel.contentView addSubview:an];
-        [panel.contentView addSubview:te];
+        [panel.contentView addSubview:au];
+        [panel.contentView addSubview:ca];
 
         // ---- 底部操作
         CGFloat by = ph - 40;
@@ -658,6 +774,13 @@ static void XQBuildUIAttempt(void) {
         gBall = ball;
 
         XQLog(@"[UI] 悬浮球就绪 · 单击展开 · 拖动换位 · 长按复制日志");
+        if (!CGRectIsEmpty(gBoardRect)) {
+            XQLog(@"[AUTO] 已载入校准 x=%.0f y=%.0f w=%.0f h=%.0f",
+                  gBoardRect.origin.x, gBoardRect.origin.y,
+                  gBoardRect.size.width, gBoardRect.size.height);
+        } else {
+            XQLog(@"[AUTO] 首次使用请点「校准」，按提示点棋盘左上角和右下角");
+        }
     });
 }
 
@@ -770,9 +893,20 @@ static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString
             } completion:nil];
         }
 
+        gLastBest = [best copy];
+        gLastBestFEN = [fen copy];
         NSString *tag = redMate > 0 ? @"必杀" : (redMate < 0 ? @"被将死" : @"");
         XQLog(@"[AI] 深度 %d · cp %d · mate %d %@ · 最佳 %@ · 红方胜率 %.1f%%",
               depth, redCp, redMate, tag, best ?: @"--", win * 100.0);
+
+        if (gAutoMovePending) {
+            gAutoMovePending = NO;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                NSString *m = [gLastBest copy];
+                if (m.length) XQPerformMove(m);
+            });
+        }
     });
 }
 
@@ -780,6 +914,107 @@ static void XQMark(NSString *step) {
     [[NSUserDefaults standardUserDefaults] setObject:step forKey:@"xq_last_step"];
     [[NSUserDefaults standardUserDefaults] synchronize];
     XQLog(@"[AI] %@", step);
+}
+
+// ---------------------------------------------------------------- 自动落子
+
+static UIWindow *XQGameWindow(void) {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if (w == gWin) continue;
+            if (!w.hidden && w.windowLevel <= UIWindowLevelNormal + 1) return w;
+        }
+    }
+    return UIApplication.sharedApplication.keyWindow;
+}
+
+static void XQLoadBoardRect(void) {
+    NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"xq_board_rect"];
+    if (a.count == 4) {
+        gBoardRect = CGRectMake([a[0] doubleValue], [a[1] doubleValue],
+                                [a[2] doubleValue], [a[3] doubleValue]);
+    }
+}
+
+static void XQSaveBoardRect(void) {
+    NSArray *a = @[ @(gBoardRect.origin.x), @(gBoardRect.origin.y),
+                    @(gBoardRect.size.width), @(gBoardRect.size.height) ];
+    [[NSUserDefaults standardUserDefaults] setObject:a forKey:@"xq_board_rect"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+static BOOL XQUCIToPoints(NSString *uci, CGPoint *from, CGPoint *to) {
+    if (uci.length < 4) return NO;
+    if (CGRectIsEmpty(gBoardRect)) return NO;
+    int c1 = [uci characterAtIndex:0] - 'a';
+    int r1 = [uci characterAtIndex:1] - '0';
+    int c2 = [uci characterAtIndex:2] - 'a';
+    int r2 = [uci characterAtIndex:3] - '0';
+    if (c1 < 0 || c1 > 8 || c2 < 0 || c2 > 8) return NO;
+    if (r1 < 0 || r1 > 9 || r2 < 0 || r2 > 9) return NO;
+    CGFloat dx = gBoardRect.size.width / 8.0;
+    CGFloat dy = gBoardRect.size.height / 9.0;
+    from->x = gBoardRect.origin.x + c1 * dx;
+    from->y = gBoardRect.origin.y + (9 - r1) * dy;
+    to->x = gBoardRect.origin.x + c2 * dx;
+    to->y = gBoardRect.origin.y + (9 - r2) * dy;
+    return YES;
+}
+
+static BOOL XQSendPhase(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase phase, UITouch *t) {
+    [t setValue:@(phase) forKey:@"phase"];
+    [t setValue:win forKey:@"window"];
+    [t setValue:view forKey:@"view"];
+    [t setValue:@(1) forKey:@"tapCount"];
+    [t setValue:[NSValue valueWithCGPoint:pt] forKey:@"locationInWindow"];
+    [t setValue:[NSValue valueWithCGPoint:pt] forKey:@"_locationInWindow"];
+
+    UIEvent *ev = [[UIEvent alloc] init];
+    SEL sel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
+    if (![ev respondsToSelector:sel]) return NO;
+    typedef void (*Fn)(id, SEL, UITouch *, BOOL);
+    ((Fn)objc_msgSend)(ev, sel, t, NO);
+    [UIApplication.sharedApplication sendEvent:ev];
+    return YES;
+}
+
+static void XQTapAt(CGPoint pt) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = XQGameWindow();
+        if (!win) { XQLog(@"[AUTO] 找不到游戏 window"); return; }
+        UIView *view = [win hitTest:pt withEvent:nil];
+        if (!view) view = win;
+        @try {
+            UITouch *t = [[UITouch alloc] init];
+            if (!XQSendPhase(win, view, pt, UITouchPhaseBegan, t)) {
+                XQLog(@"[AUTO] 触摸注入不可用（_addTouch 缺失）");
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try {
+                    XQSendPhase(win, view, pt, UITouchPhaseEnded, t);
+                } @catch (NSException *e) {
+                    XQLog(@"[AUTO] 抬起异常 %@", e.reason);
+                }
+            });
+        } @catch (NSException *e) {
+            XQLog(@"[AUTO] 触摸异常 %@", e.reason);
+        }
+    });
+}
+
+static void XQPerformMove(NSString *uci) {
+    CGPoint a, b;
+    if (!XQUCIToPoints(uci, &a, &b)) {
+        XQLog(@"[AUTO] 无法解析 %@（棋盘未校准）", uci);
+        return;
+    }
+    XQLog(@"[AUTO] 落子 %@ · (%.0f,%.0f) → (%.0f,%.0f)", uci, a.x, a.y, b.x, b.y);
+    XQTapAt(a);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ XQTapAt(b); });
 }
 
 static void XQAnalyze(NSString *fen, int depth) {
@@ -1091,6 +1326,7 @@ static void XQEntry(void) {
     NSLog(@"[XQAI] dylib loaded pid=%d", getpid());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
+        XQLoadBoardRect();
         XQBuildUI();
         XQLog(@"XQAI v3 启动 · 引擎分析");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
