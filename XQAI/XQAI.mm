@@ -1057,7 +1057,7 @@ static BOOL XQDetectBoardRect(CGRect *out) {
     if (W < 60 || H < 60) return NO;
 
     size_t bpr = W * 4;
-    uint8_t *buf = calloc(bpr * H, 1);
+    uint8_t *buf = (uint8_t *)calloc(bpr * H, 1);
     if (!buf) return NO;
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -1070,8 +1070,8 @@ static BOOL XQDetectBoardRect(CGRect *out) {
     CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), cg);
     CGContextRelease(ctx);
 
-    int *rowHit = calloc(H, sizeof(int));
-    int *colHit = calloc(W, sizeof(int));
+    int *rowHit = (int *)calloc(H, sizeof(int));
+    int *colHit = (int *)calloc(W, sizeof(int));
     if (!rowHit || !colHit) { free(buf); free(rowHit); free(colHit); return NO; }
 
     for (size_t y = 0; y < H; y++) {
