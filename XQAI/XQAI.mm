@@ -127,7 +127,7 @@ static CFTimeInterval gLastDragEnd = 0;
 
 // ---- AI 分析状态
 static NSString *gLastFEN = nil;
-static int gDepth = 18;
+static int gDepth = 12;
 static BOOL gAnalyzing = NO;
 static BOOL gEngineSeen = NO;
 static CGRect gBoardRect;
@@ -1241,12 +1241,19 @@ static void XQAnalyze(NSString *fen, int depth) {
                     int cp = 0, mate = 0, lastDepth = 0;
                     NSString *best = nil;
                     int drain = 0;
+                    int dbgBlocks = 0;
+                    int shownDepth = 0;
                     for (int i = 0; i < 1200; i++) {
-                        if ([t0 timeIntervalSinceNow] < -25.0) break;
+                        if ([t0 timeIntervalSinceNow] < -15.0) break;
                         NSString *block = ((XQS0)objc_msgSend)(c2, NSSelectorFromString(@"getReply"));
                         if (!block.length) {
                             [NSThread sleepForTimeInterval:0.008];
                             continue;
+                        }
+                        if (dbgBlocks < 3) {
+                            NSString *p = block.length > 90 ? [block substringToIndex:90] : block;
+                            XQLog(@"[AI] 收到块 %lu 字符: %@", (unsigned long)block.length, p);
+                            dbgBlocks++;
                         }
                         for (NSString *raw in [block componentsSeparatedByString:@"\n"]) {
                             NSString *line = XQStripPrefix(raw);
@@ -1270,6 +1277,13 @@ static void XQAnalyze(NSString *fen, int depth) {
                                 if (t.count > 1) best = t[1];
                             }
                         }
+                        if (lastDepth > shownDepth) {
+                            shownDepth = lastDepth;
+                            int d = lastDepth;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                if (gDepthValue) gDepthValue.text = [NSString stringWithFormat:@"%d", d];
+                            });
+                        }
                         if (best.length) {
                             if (++drain > 20) break;
                         }
@@ -1280,7 +1294,7 @@ static void XQAnalyze(NSString *fen, int depth) {
                     if (best.length) {
                         XQPresentResult(fen, lastDepth > 0 ? lastDepth : depth, cp, mate, best);
                     } else {
-                        XQLog(@"[AI] 25 秒内没有 bestmove");
+                        XQLog(@"[AI] 15 秒内没有 bestmove（引擎无输出）");
                         dispatch_async(dispatch_get_main_queue(), ^{
                             if (gBestValue) gBestValue.text = @"无输出";
                         });
@@ -1290,11 +1304,11 @@ static void XQAnalyze(NSString *fen, int depth) {
         }
     });
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(22 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (gAnalyzing) {
             gAnalyzing = NO;
-            XQLog(@"[AI] 32s 兜底复位");
+            XQLog(@"[AI] 22s 兜底复位");
         }
     });
 }
