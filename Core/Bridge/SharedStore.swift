@@ -41,7 +41,7 @@ enum DarwinNotify {
             CFNotificationCenterGetDarwinNotifyCenter(),
             nil,
             callback,
-            notificationName,
+            name as CFString,
             nil,
             .deliverImmediately
         )
