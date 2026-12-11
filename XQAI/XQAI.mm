@@ -106,6 +106,7 @@ static int  gMySide = 0;             // 0=红 1=黑
 static NSString *gMoveSentPos = nil; // 落子时的局面（用于判断是否已走过）
 static NSTimeInterval gMoveSentAt = 0;
 static int gMoveStall = 0;           // 同一局面重复落子次数
+static int gSideFlips = 0;           // 执方自动纠正次数
 static int gAutoCalTries = 0;        // 自动校准尝试次数
 static int gAnalyzeGen = 0;          // 分析代次，防陈旧线程复位
 static NSString *gAnalyzePos = nil;  // 本轮回合分析时的局面命令
@@ -150,6 +151,10 @@ static void XQCloudQuery(NSString *pos, NSString *best, int cp);
 static void XQLLMComment(NSString *pos, NSString *best, int cp, int mate);
 static NSString *XQLLMKey(void);
 static void XQAutoCalibrate(void);
+static BOOL XQBoardFromPos(NSString *pos, char b[10][9], BOOL *redTurn, int *moved);
+static BOOL XQLegalPseudo(char b[10][9], NSString *uci, NSString **why);
+static void XQShowHintArrow(NSString *uci);
+static void XQClearHintArrow(void);
 
 @interface XQHub : NSObject <UIGestureRecognizerDelegate>
 - (void)startManualCal;
@@ -304,6 +309,8 @@ static void XQSetExpanded(BOOL on) {
                             options:UIViewAnimationOptionCurveEaseOut animations:^{
             gBall.center = CGPointMake(x, y);
         } completion:nil];
+        [[NSUserDefaults standardUserDefaults] setObject:@[ @(x), @(y) ]
+                                                  forKey:@"xq_ball_center"];
     }
 }
 
@@ -712,7 +719,7 @@ static void XQBuildUIAttempt(void) {
         [panel.contentView.layer addSublayer:line];
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(18, 14, pw - 100, 20)];
-        title.text = @"XQAI · 智能棋辅 v12";
+        title.text = @"XQAI · 智能棋辅 v13";
         title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightHeavy];
         title.textColor = XRGB(124, 255, 178, 1);
         [panel.contentView addSubview:title];
@@ -930,7 +937,16 @@ static void XQBuildUIAttempt(void) {
 
         // ---- 悬浮球
         CGFloat s = 52;
-        UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(W - s - 14, H * 0.62, s, s)];
+        CGFloat bx0 = W - s - 14, by0 = H * 0.62;
+        NSArray *bcSaved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"xq_ball_center"];
+        if (bcSaved.count == 2) {
+            CGFloat tx = [bcSaved[0] doubleValue], ty = [bcSaved[1] doubleValue];
+            if (tx > s / 2 && tx < W - s / 2 && ty > 90 && ty < H - 90) {
+                bx0 = tx - s / 2;
+                by0 = ty - s / 2;
+            }
+        }
+        UIView *ball = [[UIView alloc] initWithFrame:CGRectMake(bx0, by0, s, s)];
         ball.layer.shadowColor = XRGB(0, 216, 255, 1).CGColor;
         ball.layer.shadowOpacity = 0.55;
         ball.layer.shadowRadius = 12;
@@ -1167,10 +1183,25 @@ static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString
             XQLLMComment(posForNet, best, cp, mate);
         }
 
+        // 本地伪合法校验：起点有子、不吃自己人、走法符合棋子规则
+        BOOL legal = YES;
+        NSString *whyNot = nil;
+        NSString *posForLegal = gAnalyzePos.length ? gAnalyzePos : gLastPosCmd;
+        char bb[10][9];
+        BOOL r2 = YES;
+        int mv2 = 0;
+        if (best.length && posForLegal.length &&
+            XQBoardFromPos(posForLegal, bb, &r2, &mv2) &&
+            !XQLegalPseudo(bb, best, &whyNot)) {
+            legal = NO;
+            XQLog(@"[AI] 着法 %@ 不合法（%@），本轮不落子", best, whyNot ?: @"?");
+        }
+        if (best.length && legal) XQShowHintArrow(best);
+
         BOOL posStillCurrent = (gAnalyzePos.length && gLastPosCmd.length)
             ? [gAnalyzePos isEqualToString:gLastPosCmd]
             : YES;
-        BOOL needMove = (gAutoMovePending || gAutoPlay) && best.length;
+        BOOL needMove = (gAutoMovePending || gAutoPlay) && best.length && legal;
         gAutoMovePending = NO;
         if (needMove) {
             if (!posStillCurrent) {
@@ -1396,6 +1427,106 @@ static BOOL XQUCIToPoints(NSString *uci, CGPoint *from, CGPoint *to) {
     return YES;
 }
 
+static UIView *gArrowView = nil;
+
+static void XQClearHintArrow(void) {
+    if (!gArrowView) return;
+    UIView *v = gArrowView;
+    gArrowView = nil;
+    [UIView animateWithDuration:0.18 animations:^{ v.alpha = 0; }
+                     completion:^(BOOL f) { [v removeFromSuperview]; }];
+}
+
+// 在真实棋盘上叠一条最佳着法箭头：青环起点、绿环终点、发光连线 + 箭头
+static void XQShowHintArrow(NSString *uci) {
+    CGPoint a, b;
+    if (!XQUCIToPoints(uci, &a, &b)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gRoot) return;
+        XQClearHintArrow();
+
+        UIView *ov = [[UIView alloc] initWithFrame:gRoot.bounds];
+        ov.userInteractionEnabled = NO;
+        ov.backgroundColor = UIColor.clearColor;
+
+        UIColor *cyan = XRGB(0, 232, 255, 0.95);
+        UIColor *mint = XRGB(60, 255, 170, 0.95);
+
+        CAShapeLayer *s1 = [CAShapeLayer layer];
+        s1.path = [UIBezierPath bezierPathWithOvalInRect:
+                   CGRectMake(a.x - 13, a.y - 13, 26, 26)].CGPath;
+        s1.fillColor = XRGB(0, 232, 255, 0.16).CGColor;
+        s1.strokeColor = cyan.CGColor;
+        s1.lineWidth = 3.0;
+        s1.shadowColor = cyan.CGColor;
+        s1.shadowOpacity = 0.9; s1.shadowRadius = 8; s1.shadowOffset = CGSizeZero;
+        [ov.layer addSublayer:s1];
+
+        CAShapeLayer *s2 = [CAShapeLayer layer];
+        s2.path = [UIBezierPath bezierPathWithOvalInRect:
+                   CGRectMake(b.x - 15, b.y - 15, 30, 30)].CGPath;
+        s2.fillColor = XRGB(60, 255, 170, 0.18).CGColor;
+        s2.strokeColor = mint.CGColor;
+        s2.lineWidth = 3.5;
+        s2.shadowColor = mint.CGColor;
+        s2.shadowOpacity = 0.95; s2.shadowRadius = 10; s2.shadowOffset = CGSizeZero;
+        [ov.layer addSublayer:s2];
+
+        CGFloat dx = b.x - a.x, dy = b.y - a.y;
+        CGFloat len = sqrt(dx * dx + dy * dy);
+        if (len > 1.0) {
+            CGFloat ux = dx / len, uy = dy / len;
+            CGPoint p1 = CGPointMake(a.x + ux * 15, a.y + uy * 15);
+            CGPoint p2 = CGPointMake(b.x - ux * 22, b.y - uy * 22);
+
+            UIBezierPath *line = [UIBezierPath bezierPath];
+            [line moveToPoint:p1];
+            [line addLineToPoint:p2];
+            CAShapeLayer *ls = [CAShapeLayer layer];
+            ls.path = line.CGPath;
+            ls.strokeColor = mint.CGColor;
+            ls.fillColor = UIColor.clearColor.CGColor;
+            ls.lineWidth = 6.0;
+            ls.lineCap = kCALineCapRound;
+            ls.shadowColor = mint.CGColor;
+            ls.shadowOpacity = 0.9; ls.shadowRadius = 7; ls.shadowOffset = CGSizeZero;
+            ls.strokeEnd = 1.0;
+            CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+            draw.fromValue = @0.0;
+            draw.toValue = @1.0;
+            draw.duration = 0.28;
+            draw.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [ls addAnimation:draw forKey:@"draw"];
+            [ov.layer addSublayer:ls];
+
+            CGPoint hb = CGPointMake(p2.x - ux * 16, p2.y - uy * 16);
+            CGPoint nrm = CGPointMake(-uy, ux);
+            UIBezierPath *head = [UIBezierPath bezierPath];
+            [head moveToPoint:p2];
+            [head addLineToPoint:CGPointMake(hb.x + nrm.x * 10, hb.y + nrm.y * 10)];
+            [head addLineToPoint:CGPointMake(hb.x - nrm.x * 10, hb.y - nrm.y * 10)];
+            [head closePath];
+            CAShapeLayer *hs = [CAShapeLayer layer];
+            hs.path = head.CGPath;
+            hs.fillColor = mint.CGColor;
+            hs.shadowColor = mint.CGColor;
+            hs.shadowOpacity = 0.9; hs.shadowRadius = 8; hs.shadowOffset = CGSizeZero;
+            [ov.layer addSublayer:hs];
+        }
+
+        ov.alpha = 0;
+        if (gBackdrop) [gRoot insertSubview:ov aboveSubview:gBackdrop];
+        else [gRoot addSubview:ov];
+        gArrowView = ov;
+        [UIView animateWithDuration:0.18 animations:^{ ov.alpha = 1; }];
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (gArrowView == ov) XQClearHintArrow();
+        });
+    });
+}
+
 static BOOL XQSendPhase(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase phase, UITouch *t) {
     [t setValue:@(phase) forKey:@"phase"];
     [t setValue:win forKey:@"window"];
@@ -1481,6 +1612,15 @@ static void XQPerformMove(NSString *uci) {
         XQLog(@"[AUTO] 着法格式非法「%@」，跳过", uci);
         return;
     }
+    NSString *why = nil;
+    char bb[10][9];
+    BOOL rr = YES;
+    int mvn = 0;
+    if (gLastPosCmd.length && XQBoardFromPos(gLastPosCmd, bb, &rr, &mvn) &&
+        !XQLegalPseudo(bb, uci, &why)) {
+        XQLog(@"[AUTO] 拒绝非法着法 %@（%@）", uci, why ?: @"?");
+        return;
+    }
     CGPoint a, b;
     if (!XQUCIToPoints(uci, &a, &b)) {
         XQLog(@"[AUTO] 无法解析 %@（棋盘未校准）", uci);
@@ -1499,6 +1639,24 @@ static void XQPerformMove(NSString *uci) {
         if (!gAutoPlay) return;
         if (!gMoveSentPos.length || ![gMoveSentPos isEqualToString:gLastPosCmd]) return;
         if (gMoveStall >= 2) {
+            if (gSideFlips < 2) {
+                gSideFlips++;
+                gMySide = 1 - gMySide;
+                gMoveStall = 0;
+                gMoveSentPos = nil;
+                gMoveSentAt = 0;
+                XQLog(@"[AUTO] %@ 三次没落上，改判我方执%@再试",
+                      sent, gMySide == 0 ? @"红" : @"黑");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (gSideBtn) {
+                        [gSideBtn setTitle:(gMySide == 0 ? @"我方执红" : @"我方执黑")
+                                  forState:UIControlStateNormal];
+                    }
+                });
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ XQAutoTick(); });
+                return;
+            }
             gAutoPlay = NO;
             XQLog(@"[AUTO] %@ 连试 3 次都没落上去，自动已暂停", sent);
             [gHub paintAutoBtn];
@@ -1539,6 +1697,7 @@ static void XQAutoEval(void) {
         return;
     }
     int ply = XQPosPlyCount(gLastPosCmd);
+    if (gMoveSentPos.length && ![gMoveSentPos isEqualToString:gLastPosCmd]) gSideFlips = 0;
     if (gMoveSentPos.length && [gMoveSentPos isEqualToString:gLastPosCmd]) {
         NSTimeInterval dt = [[NSDate date] timeIntervalSince1970] - gMoveSentAt;
         if (dt < 10.0) return;
@@ -1749,14 +1908,13 @@ static void XQAnalyze(NSString *fen, int depth) {
 
 // ---------------------------------------------------------------- 局面推演 / 云库 / 讲棋
 
-// 把 "position fen <开局> moves m1 m2 ..." 推演成当前局面的真实 FEN。
-// 不校验走子合法性，只做棋子搬运（含吃子），足够给云库和讲棋当输入。
-static NSString *XQPosToFEN(NSString *pos) {
-    if (![pos isKindOfClass:NSString.class] || !pos.length) return nil;
+// 把 "position fen <开局> moves m1 m2 ..." 拆成棋盘数组
+static BOOL XQBoardFromPos(NSString *pos, char b[10][9], BOOL *redTurn, int *moved) {
+    if (![pos isKindOfClass:NSString.class] || !pos.length) return NO;
     NSRange r = [pos rangeOfString:@"position fen "];
     if (r.location == NSNotFound) {
         r = [pos rangeOfString:@"fen "];
-        if (r.location == NSNotFound) return nil;
+        if (r.location == NSNotFound) return NO;
     }
     NSString *rest = [pos substringFromIndex:NSMaxRange(r)];
     NSRange mv = [rest rangeOfString:@" moves "];
@@ -1764,12 +1922,11 @@ static NSString *XQPosToFEN(NSString *pos) {
     NSString *moves = (mv.location == NSNotFound) ? @"" : [rest substringFromIndex:NSMaxRange(mv)];
 
     NSArray<NSString *> *parts = [fen componentsSeparatedByString:@" "];
-    if (parts.count < 2) return nil;
+    if (parts.count < 2) return NO;
     NSArray<NSString *> *rows = [parts[0] componentsSeparatedByString:@"/"];
-    if (rows.count != 10) return nil;
+    if (rows.count != 10) return NO;
 
-    char b[10][9];
-    memset(b, 0, sizeof(b));
+    memset(b, 0, 90);
     for (int i = 0; i < 10; i++) {
         int c = 0;
         for (NSUInteger k = 0; k < rows[i].length && c < 9; k++) {
@@ -1782,8 +1939,8 @@ static NSString *XQPosToFEN(NSString *pos) {
         }
     }
 
-    BOOL redTurn = [parts[1] isEqualToString:@"w"];
-    int moved = 0;
+    BOOL red = [parts[1] isEqualToString:@"w"];
+    int n = 0;
     for (NSString *m in [moves componentsSeparatedByString:@" "]) {
         if (m.length < 4) continue;
         int c1 = [m characterAtIndex:0] - 'a';
@@ -1796,10 +1953,15 @@ static NSString *XQPosToFEN(NSString *pos) {
         if (!b[y1][c1]) continue;
         b[y2][c2] = b[y1][c1];
         b[y1][c1] = 0;
-        redTurn = !redTurn;
-        moved++;
+        red = !red;
+        n++;
     }
+    if (redTurn) *redTurn = red;
+    if (moved) *moved = n;
+    return YES;
+}
 
+static NSString *XQFENFromBoard(char b[10][9], BOOL redTurn, int moved) {
     NSMutableString *out = [NSMutableString string];
     for (int i = 0; i < 10; i++) {
         int empty = 0;
@@ -1815,6 +1977,114 @@ static NSString *XQPosToFEN(NSString *pos) {
         if (i != 9) [out appendString:@"/"];
     }
     return [NSString stringWithFormat:@"%@ %@ - - 0 %d", out, redTurn ? @"w" : @"b", moved + 1];
+}
+
+// 把 "position fen <开局> moves m1 m2 ..." 推演成当前局面的真实 FEN。
+static NSString *XQPosToFEN(NSString *pos) {
+    char b[10][9];
+    BOOL red = YES;
+    int moved = 0;
+    if (!XQBoardFromPos(pos, b, &red, &moved)) return nil;
+    return XQFENFromBoard(b, red, moved);
+}
+
+// ---------------------------------------------------------------- 着法合法性（伪合法，够挡错误着法）
+
+static BOOL XQIsRedPiece(char c) { return c >= 'A' && c <= 'Z'; }
+static BOOL XQSameSide(char a, char c) {
+    return (XQIsRedPiece(a) && XQIsRedPiece(c)) || (!XQIsRedPiece(a) && !XQIsRedPiece(c));
+}
+
+// 同线两格之间夹着的棋子数；不同线返回 -1
+static int XQBetween(char b[10][9], int x1, int y1, int x2, int y2) {
+    int n = 0;
+    if (x1 == x2) {
+        int lo = MIN(y1, y2) + 1, hi = MAX(y1, y2);
+        for (int y = lo; y < hi; y++) if (b[y][x1]) n++;
+        return n;
+    }
+    if (y1 == y2) {
+        int lo = MIN(x1, x2) + 1, hi = MAX(x1, x2);
+        for (int x = lo; x < hi; x++) if (b[y1][x]) n++;
+        return n;
+    }
+    return -1;
+}
+
+static BOOL XQLegalPseudo(char b[10][9], NSString *uci, NSString **why) {
+    if (uci.length < 4) return NO;
+    int x1 = [uci characterAtIndex:0] - 'a', r1 = [uci characterAtIndex:1] - '0';
+    int x2 = [uci characterAtIndex:2] - 'a', r2 = [uci characterAtIndex:3] - '0';
+    if (x1 < 0 || x1 > 8 || x2 < 0 || x2 > 8 || r1 < 0 || r1 > 9 || r2 < 0 || r2 > 9) {
+        if (why) *why = @"坐标越界";
+        return NO;
+    }
+    int y1 = 9 - r1, y2 = 9 - r2;
+    char p = b[y1][x1], q = b[y2][x2];
+    if (!p) { if (why) *why = @"起点没棋子"; return NO; }
+    if (q && XQSameSide(p, q)) { if (why) *why = @"目标是自己人"; return NO; }
+    if (x1 == x2 && y1 == y2) { if (why) *why = @"原地不动"; return NO; }
+
+    BOOL red = XQIsRedPiece(p);
+    char t = (char)p;
+    if (t >= 'A' && t <= 'Z') t = (char)(t + 32);
+    int dx = abs(x2 - x1), dy = abs(y2 - y1);
+
+    switch (t) {
+        case 'r':
+            if (x1 != x2 && y1 != y2) { if (why) *why = @"车不能走斜线"; return NO; }
+            if (XQBetween(b, x1, y1, x2, y2) != 0) { if (why) *why = @"车被挡住"; return NO; }
+            return YES;
+        case 'c': {
+            if (x1 != x2 && y1 != y2) { if (why) *why = @"炮不能走斜线"; return NO; }
+            int n = XQBetween(b, x1, y1, x2, y2);
+            if (q) { if (n != 1) { if (why) *why = @"炮吃子要一个炮架"; return NO; } }
+            else { if (n != 0) { if (why) *why = @"炮平移不能隔子"; return NO; } }
+            return YES;
+        }
+        case 'n':
+            if (!((dx == 1 && dy == 2) || (dx == 2 && dy == 1))) {
+                if (why) *why = @"马走法不对";
+                return NO;
+            }
+            if (dy == 2) {
+                if (b[y1 + (y2 > y1 ? 1 : -1)][x1]) { if (why) *why = @"马腿被别"; return NO; }
+            } else {
+                if (b[y1][x1 + (x2 > x1 ? 1 : -1)]) { if (why) *why = @"马腿被别"; return NO; }
+            }
+            return YES;
+        case 'b': {
+            if (dx != 2 || dy != 2) { if (why) *why = @"象走法不对"; return NO; }
+            int ex = x1 + (x2 > x1 ? 1 : -1), ey = y1 + (y2 > y1 ? 1 : -1);
+            if (b[ey][ex]) { if (why) *why = @"塞象眼"; return NO; }
+            if (red && y2 < 5) { if (why) *why = @"相过河"; return NO; }
+            if (!red && y2 > 4) { if (why) *why = @"象过河"; return NO; }
+            return YES;
+        }
+        case 'a':
+            if (dx != 1 || dy != 1) { if (why) *why = @"士走法不对"; return NO; }
+            if (x2 < 3 || x2 > 5) { if (why) *why = @"士出九宫"; return NO; }
+            if (red && (y2 < 7 || y2 > 9)) { if (why) *why = @"士出九宫"; return NO; }
+            if (!red && (y2 < 0 || y2 > 2)) { if (why) *why = @"士出九宫"; return NO; }
+            return YES;
+        case 'k':
+            if (dx + dy != 1) { if (why) *why = @"将走法不对"; return NO; }
+            if (x2 < 3 || x2 > 5) { if (why) *why = @"将出九宫"; return NO; }
+            if (red && (y2 < 7 || y2 > 9)) { if (why) *why = @"将出九宫"; return NO; }
+            if (!red && (y2 < 0 || y2 > 2)) { if (why) *why = @"将出九宫"; return NO; }
+            return YES;
+        case 'p': {
+            int fy = red ? -1 : 1;
+            if (x1 == x2 && (y2 - y1) == fy) return YES;
+            BOOL crossed = red ? (y1 <= 4) : (y1 >= 5);
+            if (crossed && y1 == y2 && dx == 1) return YES;
+            if (why) *why = @"兵走法不对";
+            return NO;
+        }
+        default:
+            if (why) *why = @"未知棋子";
+            return NO;
+    }
 }
 
 static NSString *XQURLEncodeFEN(NSString *fen) {
@@ -2251,7 +2521,7 @@ static void XQEntry(void) {
                                                                : [ud0 boolForKey:@"xq_autoplay"];
         XQBuildUI();
         XQWatchdogTick();
-        XQLog(@"XQAI v12 启动 · 引擎独占 / 看门狗");
+        XQLog(@"XQAI v13 启动 · 着法箭头 / 合法性 / 自纠正");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
         NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
         if (last.length) {
