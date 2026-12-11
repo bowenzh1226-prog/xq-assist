@@ -1129,12 +1129,53 @@ static BOOL XQSendPhase(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase ph
     [t setValue:[NSValue valueWithCGPoint:pt] forKey:@"_locationInWindow"];
 
     UIEvent *ev = [[UIEvent alloc] init];
+
+    // 1) iOS 14~17 的老私有入口
+    NSString *used = nil;
     SEL sel = NSSelectorFromString(@"_addTouch:forDelayedDelivery:");
-    if (![ev respondsToSelector:sel]) return NO;
-    typedef void (*Fn)(id, SEL, UITouch *, BOOL);
-    ((Fn)objc_msgSend)(ev, sel, t, NO);
-    [UIApplication.sharedApplication sendEvent:ev];
-    return YES;
+    if ([ev respondsToSelector:sel]) {
+        typedef void (*Fn)(id, SEL, UITouch *, BOOL);
+        ((Fn)objc_msgSend)(ev, sel, t, NO);
+        [UIApplication.sharedApplication sendEvent:ev];
+        used = @"_addTouch";
+    }
+
+    // 2) 直接塞 _touches 集合
+    if (!used) {
+        @try {
+            [ev setValue:[NSMutableSet setWithObject:t] forKey:@"_touches"];
+            [UIApplication.sharedApplication sendEvent:ev];
+            used = @"_touches";
+        } @catch (NSException *e) {
+            XQLog(@"[AUTO] _touches 不可写: %@", e.reason);
+        }
+    }
+
+    // 3) 直接调用视图触摸回调（Cocos 的 GLView 会接住）
+    if (!used) {
+        @try { [ev setValue:[NSMutableSet setWithObject:t] forKey:@"_touches"]; } @catch (NSException *e) {}
+        @try {
+            NSSet *set = [NSSet setWithObject:t];
+            if (phase == UITouchPhaseBegan) {
+                [view touchesBegan:set withEvent:ev];
+            } else {
+                [view touchesEnded:set withEvent:ev];
+            }
+            used = @"touchesBegan";
+        } @catch (NSException *e) {
+            XQLog(@"[AUTO] touchesBegan 异常 %@", e.reason);
+        }
+    }
+
+    if (used) {
+        static int shown = 0;
+        if (shown < 4) {
+            XQLog(@"[AUTO] 注入方式: %@ (phase %d)", used, (int)phase);
+            shown++;
+        }
+        return YES;
+    }
+    return NO;
 }
 
 static void XQTapAt(CGPoint pt) {
@@ -1146,7 +1187,7 @@ static void XQTapAt(CGPoint pt) {
         @try {
             UITouch *t = [[UITouch alloc] init];
             if (!XQSendPhase(win, view, pt, UITouchPhaseBegan, t)) {
-                XQLog(@"[AUTO] 触摸注入不可用（_addTouch 缺失）");
+                XQLog(@"[AUTO] 三级触摸注入全部失败");
                 return;
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.07 * NSEC_PER_SEC)),
