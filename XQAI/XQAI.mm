@@ -152,6 +152,7 @@ static BOOL XQIsAICall(void) {
 
 static void XQAnalyze(NSString *fen, int depth);
 static void XQPerformMove(NSString *uci);
+static void XQSaveBoardRect(void);
 static NSString *XQStartFEN(void);
 static NSString *XQExtractFEN(NSString *cmd);
 static void XQUpdateFEN(NSString *fen);
