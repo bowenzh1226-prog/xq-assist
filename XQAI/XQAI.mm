@@ -1871,7 +1871,7 @@ static void XQLLMComment(NSString *pos, NSString *best, int cp, int mate) {
          "请用三句话讲棋，每句 30 字内：1) 这步的意图；2) 对方最狠的反击点；3) 我方接下来两手的计划。"
          "只输出三句中文，不要坐标表、不要标题、不要 markdown。",
         fen, side, best ?: @"--", gLastAnalyzeDepth, cp,
-        mate != 0 ? "，有杀" : @""];
+        mate != 0 ? @"，有杀" : @""];
 
     NSDictionary *body = @{
         @"model": model,
