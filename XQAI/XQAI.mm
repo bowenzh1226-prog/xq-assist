@@ -14,6 +14,7 @@
 #import <string.h>
 #import <math.h>
 #import <stdlib.h>
+#import <mach/mach_time.h>
 
 static UIColor *XRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
@@ -98,6 +99,7 @@ static NSString *gLastPosCmd = nil;
 static NSString *gLastBestPos = nil;
 static BOOL gEngineBusy = NO;
 static BOOL gEngineSolo = NO;        // 分析期间独占引擎：扣住游戏的 go / getReply
+static BOOL gEngineSetup = NO;       // Threads / Hash / Ponder 是否已下发（restart 后复位）
 static NSDate *gLastGoTime = nil;
 static int gAnalyzeRetry = 0;
 static BOOL gAutoMovePending = NO;
@@ -719,7 +721,7 @@ static void XQBuildUIAttempt(void) {
         [panel.contentView.layer addSublayer:line];
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(18, 14, pw - 100, 20)];
-        title.text = @"XQAI · 智能棋辅 v13";
+        title.text = @"XQAI · 智能棋辅 v14";
         title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightHeavy];
         title.textColor = XRGB(124, 255, 178, 1);
         [panel.contentView addSubview:title];
@@ -1527,6 +1529,85 @@ static void XQShowHintArrow(NSString *uci) {
     });
 }
 
+
+// ---------------------------------------------------------------- HID 注入（首选通道）
+// 运行时 dlopen IOKit + dlsym 私有 IOHID 符号，直接向事件系统投递 digitizer 事件。
+// 符号缺失 / 被沙箱拒绝时静默回落到 XQSendPhase 的 UITouch 通道。
+
+typedef struct __IOHIDEvent *XQHIDEventRef;
+typedef struct __IOHIDEventSystemClient *XQHIDClientRef;
+
+static int gHIDMode = 0;              // 0=未探测 1=可用 2=已停用
+static void *gHIDKit = NULL;
+static XQHIDClientRef gHIDClient = NULL;
+static XQHIDEventRef (*gHIDNewFinger)(CFAllocatorRef, uint64_t, uint32_t, uint32_t,
+                                     uint32_t, double, double, double, double,
+                                     double, uint8_t, uint8_t) = NULL;
+static void (*gHIDSetInt)(XQHIDEventRef, uint32_t, int64_t) = NULL;
+static void (*gHIDSend)(XQHIDClientRef, XQHIDEventRef) = NULL;
+
+static BOOL XQHIDLoad(void) {
+    if (gHIDMode) return gHIDMode == 1;
+    gHIDMode = 2;
+    gHIDKit = dlopen("/System/Library/PrivateFrameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!gHIDKit) gHIDKit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if (!gHIDKit) { XQLog(@"[HID] IOKit 不可用 · 走 UITouch"); return NO; }
+
+    void *pFinger = dlsym(gHIDKit, "IOHIDEventCreateDigitizerFingerEvent");
+    void *pSetInt = dlsym(gHIDKit, "IOHIDEventSetIntegerValue");
+    void *pSend   = dlsym(gHIDKit, "IOHIDEventSystemClientDispatchEvent");
+    void *pClient = dlsym(gHIDKit, "IOHIDEventSystemClientCreate");
+    if (!pClient) pClient = dlsym(gHIDKit, "IOHIDEventSystemClientCreateSimpleClient");
+    if (!pFinger || !pSend || !pClient) {
+        XQLog(@"[HID] 符号缺失 finger=%p send=%p client=%p", pFinger, pSend, pClient);
+        return NO;
+    }
+    gHIDNewFinger = (decltype(gHIDNewFinger))pFinger;
+    gHIDSetInt    = (decltype(gHIDSetInt))pSetInt;
+    gHIDSend      = (decltype(gHIDSend))pSend;
+    XQHIDClientRef (*clientCreate)(CFAllocatorRef) = (decltype(clientCreate))pClient;
+    gHIDClient = clientCreate(kCFAllocatorDefault);
+    if (!gHIDClient) { XQLog(@"[HID] client 创建失败 · 走 UITouch"); return NO; }
+    gHIDMode = 1;
+    XQLog(@"[HID] digitizer 通道就绪");
+    return YES;
+}
+
+static void XQHIDPost(CGPoint pt, BOOL down) {
+    if (!gHIDClient) return;
+    CGSize scr = UIScreen.mainScreen.bounds.size;
+    if (scr.width < 1 || scr.height < 1) return;
+    double nx = pt.x / scr.width;
+    double ny = pt.y / scr.height;
+    if (nx < 0) nx = 0; if (nx > 1) nx = 1;
+    if (ny < 0) ny = 0; if (ny > 1) ny = 1;
+    XQHIDEventRef ev = gHIDNewFinger(kCFAllocatorDefault, mach_absolute_time(), 0, 2,
+                                     down ? 0x1 : 0x2, nx, ny, 0, 0, 0,
+                                     down ? 1 : 0, down ? 1 : 0);
+    if (!ev) return;
+    if (gHIDSetInt) {
+        gHIDSetInt(ev, 0x00030008, down ? 0x1 : 0x2);   // kIOHIDEventFieldDigitizerEventMask
+        gHIDSetInt(ev, 0x00030010, 1);                  // IsDisplayIntegrated
+    }
+    gHIDSend(gHIDClient, ev);
+    CFRelease((CFTypeRef)ev);
+}
+
+static BOOL XQHIDTap(CGPoint pt) {
+    if (!XQHIDLoad()) return NO;
+    XQHIDPost(pt, YES);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ XQHIDPost(pt, NO); });
+    static int shown = 0;
+    if (shown++ < 2) {
+        CGSize scr = UIScreen.mainScreen.bounds.size;
+        XQLog(@"[HID] 注入 %.0f,%.0f · 屏 %.0fx%.0f · 归一化 %.3f,%.3f",
+              pt.x, pt.y, scr.width, scr.height,
+              pt.x / MAX(scr.width, 1.0), pt.y / MAX(scr.height, 1.0));
+    }
+    return YES;
+}
+
 static BOOL XQSendPhase(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase phase, UITouch *t) {
     [t setValue:@(phase) forKey:@"phase"];
     [t setValue:win forKey:@"window"];
@@ -1575,6 +1656,7 @@ static BOOL XQSendPhase(UIWindow *win, UIView *view, CGPoint pt, UITouchPhase ph
 
 static void XQTapAt(CGPoint pt) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (gHIDMode != 2 && XQHIDTap(pt)) return;
         UIWindow *win = XQGameWindow();
         if (!win) { XQLog(@"[AUTO] 找不到游戏 window"); return; }
         UIView *view = [win hitTest:pt withEvent:nil];
@@ -1661,6 +1743,10 @@ static void XQPerformMove(NSString *uci) {
             XQLog(@"[AUTO] %@ 连试 3 次都没落上去，自动已暂停", sent);
             [gHub paintAutoBtn];
             return;
+        }
+        if (gHIDMode == 1 && gMoveStall >= 1) {
+            gHIDMode = 2;
+            XQLog(@"[HID] 两次没落上 · 停用 HID 通道，回落 UITouch");
         }
         gMoveStall++;
         XQLog(@"[AUTO] 落子未生效，第 %d 次重试 %@", gMoveStall, sent);
@@ -1815,6 +1901,20 @@ static void XQAnalyze(NSString *fen, int depth) {
                 drained++;
             }
             if (drained) XQLog(@"[AI] 清掉残留输出 %d 块", drained);
+            if (!gEngineSetup) {
+                gEngineSetup = YES;
+                ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, @"stop");
+                ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, @"setoption name Threads value 2");
+                ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, @"setoption name Hash value 256");
+                ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, @"setoption name Ponder value false");
+                ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, @"isready");
+                XQLog(@"[ENG] 参数下发 Threads=2 · Hash=256 · Ponder=false");
+                for (int w = 0; w < 60; w++) {
+                    NSString *rd = ((XQS0d)objc_msgSend)(cls, NSSelectorFromString(@"getReply"));
+                    if (!rd.length) { [NSThread sleepForTimeInterval:0.01]; continue; }
+                    if ([rd containsString:@"readyok"]) break;
+                }
+            }
             XQMark(@"2/5 engineRun position");
             NSString *posCmd = gLastPosCmd.length
                 ? gLastPosCmd
@@ -2297,6 +2397,7 @@ static uint64_t XQHookStartEngine(id self, SEL _cmd, uint64_t a1) {
     if (!XQIsAICall()) {
         XQLog(@"HOOK +startEngine:(%c) %@", gTStartEngine, XQDescribe(gTStartEngine, a1));
         gEngineSeen = YES;
+        gEngineSetup = NO;
     }
     return ((uint64_t (*)(id, SEL, uint64_t))gOrigStartEngine)(self, _cmd, a1);
 }
@@ -2341,7 +2442,10 @@ static uint64_t XQHookEngineRun(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
 }
 
 static uint64_t XQHookRestart(id self, SEL _cmd, uint64_t a1) {
-    if (!XQIsAICall()) XQLog(@"HOOK +restartEngine:(%c) %@", gTRestart, XQDescribe(gTRestart, a1));
+    if (!XQIsAICall()) {
+        gEngineSetup = NO;
+        XQLog(@"HOOK +restartEngine:(%c) %@", gTRestart, XQDescribe(gTRestart, a1));
+    }
     return ((uint64_t (*)(id, SEL, uint64_t))gOrigRestart)(self, _cmd, a1);
 }
 
@@ -2521,7 +2625,7 @@ static void XQEntry(void) {
                                                                : [ud0 boolForKey:@"xq_autoplay"];
         XQBuildUI();
         XQWatchdogTick();
-        XQLog(@"XQAI v13 启动 · 着法箭头 / 合法性 / 自纠正");
+        XQLog(@"XQAI v14 启动 · HID 注入 + Threads2 / Hash256 / 连续落子");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
         NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
         if (last.length) {
