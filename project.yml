@@ -1,0 +1,53 @@
+name: XQAssist
+options:
+  bundleIdPrefix: com.xq
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  XQAssist:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Core
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xq.assist
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/XQAssist.entitlements
+        ENABLE_BITCODE: "NO"
+    dependencies:
+      - target: XQBroadcast
+        embed: true
+        codeSign: true
+
+  XQBroadcast:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Broadcast
+      - path: Core
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.xq.assist.broadcast
+        INFOPLIST_FILE: Broadcast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Broadcast/XQBroadcast.entitlements
+        ENABLE_BITCODE: "NO"
+
+schemes:
+  XQAssist:
+    build:
+      targets:
+        XQAssist: all
+    run:
+      config: Debug
+    archive:
+      config: Release

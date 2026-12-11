@@ -1,0 +1,89 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_prefix:
+        description: "Bundle ID 前缀，例如 com.zhangsan.xq"
+        required: true
+        default: "com.example.xq"
+      app_group:
+        description: "App Group ID，留空则自动用 group.<bundle_prefix>"
+        required: false
+        default: ""
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Rewrite bundle ids and app group
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="${{ github.event.inputs.bundle_prefix }}"
+          PREFIX="${PREFIX:-com.example.xq}"
+          GROUP="${{ github.event.inputs.app_group }}"
+          GROUP="${GROUP:-group.${PREFIX}}"
+
+          if ! printf '%s' "$PREFIX" | grep -Eq '^[A-Za-z0-9.-]+$'; then
+            echo "bundle_prefix 只能包含字母、数字、点、横线: $PREFIX" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$GROUP" | grep -Eq '^[A-Za-z0-9.-]+$'; then
+            echo "app_group 只能包含字母、数字、点、横线: $GROUP" >&2
+            exit 1
+          fi
+
+          # 先替换 group，避免被 com.xq.assist 子串规则误伤
+          sed -i '' "s|group\.com\.xq\.assist|${GROUP}|g" project.yml
+          sed -i '' "s|group\.com\.xq\.assist|${GROUP}|g" App/Info.plist App/XQAssist.entitlements
+          sed -i '' "s|group\.com\.xq\.assist|${GROUP}|g" Broadcast/Info.plist Broadcast/XQBroadcast.entitlements
+
+          sed -i '' "s|com\.xq\.assist\.broadcast|${PREFIX}.broadcast|g" project.yml
+          sed -i '' "s|com\.xq\.assist|${PREFIX}|g" project.yml
+
+          echo "---- project.yml ----"
+          grep -n "PRODUCT_BUNDLE_IDENTIFIER" project.yml
+          echo "---- app group ----"
+          grep -n "XQAppGroup" App/Info.plist Broadcast/Info.plist
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build unsigned
+        run: |
+          xcodebuild \
+            -project XQAssist.xcodeproj \
+            -scheme XQAssist \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package ipa
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/XQAssist.app"
+          test -d "$APP" || { echo "找不到 $APP" >&2; exit 1; }
+          test -d "$APP/PlugIns/XQBroadcast.appex" || { echo "扩展未打进 app" >&2; exit 1; }
+
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build && zip -qry XQAssist-unsigned.ipa Payload
+          ls -lh XQAssist-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XQAssist-unsigned
+          path: build/XQAssist-unsigned.ipa
