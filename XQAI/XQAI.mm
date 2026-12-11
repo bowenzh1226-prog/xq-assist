@@ -97,6 +97,7 @@ static NSString *gLastBestFEN = nil;
 static NSString *gLastPosCmd = nil;
 static NSString *gLastBestPos = nil;
 static BOOL gEngineBusy = NO;
+static BOOL gEngineSolo = NO;        // 分析期间独占引擎：扣住游戏的 go / getReply
 static NSDate *gLastGoTime = nil;
 static int gAnalyzeRetry = 0;
 static BOOL gAutoMovePending = NO;
@@ -711,7 +712,7 @@ static void XQBuildUIAttempt(void) {
         [panel.contentView.layer addSublayer:line];
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(18, 14, pw - 100, 20)];
-        title.text = @"XQAI · 智能棋辅 v11";
+        title.text = @"XQAI · 智能棋辅 v12";
         title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightHeavy];
         title.textColor = XRGB(124, 255, 178, 1);
         [panel.contentView addSubview:title];
@@ -1053,7 +1054,7 @@ static NSString *XQExtractFEN(NSString *cmd) {
     NSRange mv = [rest rangeOfString:@" moves "];
     if (mv.location != NSNotFound) rest = [rest substringToIndex:mv.location];
     NSArray<NSString *> *parts = [rest componentsSeparatedByString:@" "];
-    if (parts.count < 4) return nil;
+    if (parts.count < 2) return nil;
     NSUInteger n = MIN(parts.count, (NSUInteger)6);
     return [[parts subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@" "];
 }
@@ -1378,12 +1379,20 @@ static BOOL XQUCIToPoints(NSString *uci, CGPoint *from, CGPoint *to) {
     int r2 = [uci characterAtIndex:3] - '0';
     if (c1 < 0 || c1 > 8 || c2 < 0 || c2 > 8) return NO;
     if (r1 < 0 || r1 > 9 || r2 < 0 || r2 > 9) return NO;
-    CGFloat dx = gBoardRect.size.width / 8.0;
-    CGFloat dy = gBoardRect.size.height / 9.0;
-    from->x = gBoardRect.origin.x + c1 * dx;
-    from->y = gBoardRect.origin.y + (9 - r1) * dy;
-    to->x = gBoardRect.origin.x + c2 * dx;
-    to->y = gBoardRect.origin.y + (9 - r2) * dy;
+    // 识别出来的是木色外框，真实交叉线比外框内缩约 1.2%，
+    // 不内缩的话边线（a 列 / 第 0 行）容易点到框外导致落子失效。
+    CGFloat ix = gBoardRect.size.width * 0.012;
+    CGFloat iy = gBoardRect.size.height * 0.012;
+    CGFloat bx = gBoardRect.origin.x + ix;
+    CGFloat by = gBoardRect.origin.y + iy;
+    CGFloat bw = gBoardRect.size.width - ix * 2.0;
+    CGFloat bh = gBoardRect.size.height - iy * 2.0;
+    CGFloat dx = bw / 8.0;
+    CGFloat dy = bh / 9.0;
+    from->x = bx + c1 * dx;
+    from->y = by + (9 - r1) * dy;
+    to->x = bx + c2 * dx;
+    to->y = by + (9 - r2) * dy;
     return YES;
 }
 
@@ -1483,6 +1492,22 @@ static void XQPerformMove(NSString *uci) {
     XQTapAt(a);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.42 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ XQTapAt(b); });
+    // 2.2s 内局面没变说明这两下没被吃，立刻重试，别等 10s 看门狗
+    NSString *sent = [uci copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gAutoPlay) return;
+        if (!gMoveSentPos.length || ![gMoveSentPos isEqualToString:gLastPosCmd]) return;
+        if (gMoveStall >= 2) {
+            gAutoPlay = NO;
+            XQLog(@"[AUTO] %@ 连试 3 次都没落上去，自动已暂停", sent);
+            [gHub paintAutoBtn];
+            return;
+        }
+        gMoveStall++;
+        XQLog(@"[AUTO] 落子未生效，第 %d 次重试 %@", gMoveStall, sent);
+        XQPerformMove(sent);
+    });
 }
 
 static void XQAutoEval(void) {
@@ -1516,19 +1541,11 @@ static void XQAutoEval(void) {
     int ply = XQPosPlyCount(gLastPosCmd);
     if (gMoveSentPos.length && [gMoveSentPos isEqualToString:gLastPosCmd]) {
         NSTimeInterval dt = [[NSDate date] timeIntervalSince1970] - gMoveSentAt;
-        if (dt < 12.0) return;
-        if (gMoveStall >= 2) {
-            gAutoPlay = NO;
-            gAutoMovePending = NO;
-            XQLog(@"[AUTO] 同一局面两次落子都无效，自动已停止");
-            dispatch_async(dispatch_get_main_queue(), ^{ [gHub paintAutoBtn]; });
-            return;
-        }
-        gMoveStall++;
-        if (gLastBest.length) {
-            XQLog(@"[AUTO] 局面 %.0fs 未变，重试落子 %@", dt, gLastBest);
-            XQPerformMove(gLastBest);
-        }
+        if (dt < 10.0) return;
+        gAutoPlay = NO;
+        gAutoMovePending = NO;
+        XQLog(@"[AUTO] 同一局面 %.0fs 没变化，自动已暂停（点「连下中 · 停」可重开）", dt);
+        dispatch_async(dispatch_get_main_queue(), ^{ [gHub paintAutoBtn]; });
         return;
     }
     gMoveStall = 0;
@@ -1551,6 +1568,28 @@ static void XQAutoTick(void) {
                    dispatch_get_main_queue(), ^{
         pending = 0;
         XQAutoEval();
+    });
+}
+
+// 看门狗：自动模式下每 3s 检查一次，卡住就自己拉回来
+static void XQWatchdogTick(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (gAutoPlay && !gAnalyzing && gEngineSeen &&
+                !CGRectIsEmpty(gBoardRect) && gLastPosCmd.length && XQIsMyTurn()) {
+                NSTimeInterval idle = [[NSDate date] timeIntervalSince1970] - gMoveSentAt;
+                BOOL settled = gMoveSentPos.length && [gMoveSentPos isEqualToString:gLastPosCmd];
+                BOOL stuck = (!settled && idle > 5.0) || (settled && idle > 9.0 && gMoveStall == 0);
+                if (stuck) {
+                    XQLog(@"[AUTO] 看门狗 %.0fs 无着法，重新拉一轮", idle);
+                    gMoveSentPos = nil;
+                    gMoveStall = 0;
+                    XQAutoTick();
+                }
+            }
+        }
+        XQWatchdogTick();
     });
 }
 
@@ -1589,6 +1628,7 @@ static void XQAnalyze(NSString *fen, int depth) {
     int gen = ++gAnalyzeGen;
     gAnalyzePos = [gLastPosCmd copy];
     gAnalyzing = YES;
+    gEngineSolo = YES;
     XQMark(@"1/5 准备分析");
     double budget = MIN(25.0, MAX(4.5, (double)depth * 0.9 + 1.8));
     double cap = MIN(budget - 0.4, 0.7 + (double)depth * 0.26);
@@ -1607,6 +1647,15 @@ static void XQAnalyze(NSString *fen, int depth) {
             }
             typedef void (*XQS2)(id, SEL, int, NSString *);
             [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
+            // 先把队列里游戏的残留块清空，保证下面读到的是我们自己的输出
+            typedef NSString *(*XQS0d)(id, SEL);
+            int drained = 0;
+            for (int i = 0; i < 300; i++) {
+                NSString *stale = ((XQS0d)objc_msgSend)(cls, NSSelectorFromString(@"getReply"));
+                if (!stale.length) break;
+                drained++;
+            }
+            if (drained) XQLog(@"[AI] 清掉残留输出 %d 块", drained);
             XQMark(@"2/5 engineRun position");
             NSString *posCmd = gLastPosCmd.length
                 ? gLastPosCmd
@@ -1676,7 +1725,10 @@ static void XQAnalyze(NSString *fen, int depth) {
                         }
                     }
                     [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
-                    if (gen == gAnalyzeGen) gAnalyzing = NO;
+                    if (gen == gAnalyzeGen) {
+                        gAnalyzing = NO;
+                        gEngineSolo = NO;
+                    }
                     XQMark(@"5/5 输出结束");
                     XQLog(@"[AI] 本轮耗时 %.2fs", -[t0 timeIntervalSinceNow]);
                     if (best.length) {
@@ -1980,6 +2032,14 @@ static uint64_t XQHookStartEngine(id self, SEL _cmd, uint64_t a1) {
 }
 
 static uint64_t XQHookEngineRun(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
+    if (!XQIsAICall() && gEngineSolo && a2) {
+        NSString *c = (__bridge NSString *)(void *)a2;
+        if ([c isKindOfClass:NSString.class] && [c hasPrefix:@"go "]) {
+            static int held = 0;
+            if (held++ < 3) XQLog(@"[SOLO] 暂扣游戏 go（%lu 字）", (unsigned long)c.length);
+            return 0;
+        }
+    }
     if (!XQIsAICall()) {
         gEngineSeen = YES;
         XQLog(@"HOOK +engineRun:(%c) %@  |  (%c) %@",
@@ -2016,6 +2076,9 @@ static uint64_t XQHookRestart(id self, SEL _cmd, uint64_t a1) {
 }
 
 static uint64_t XQHookGetReply(id self, SEL _cmd) {
+    if (!XQIsAICall() && gEngineSolo) {
+        return (uint64_t)(__bridge_retained void *)[NSString string];
+    }
     uint64_t r = ((uint64_t (*)(id, SEL))gOrigGetReply)(self, _cmd);
     if (!XQIsAICall()) {
         if (gRGetReply == '@') {
@@ -2187,7 +2250,8 @@ static void XQEntry(void) {
         gAutoPlay = ([ud0 objectForKey:@"xq_autoplay"] == nil) ? YES
                                                                : [ud0 boolForKey:@"xq_autoplay"];
         XQBuildUI();
-        XQLog(@"XQAI v11 启动 · 全自动 / 极速分析");
+        XQWatchdogTick();
+        XQLog(@"XQAI v12 启动 · 引擎独占 / 看门狗");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
         NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
         if (last.length) {
