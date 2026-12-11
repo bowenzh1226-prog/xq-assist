@@ -9,6 +9,8 @@
 #import <objc/runtime.h>
 #import <JavaScriptCore/JavaScriptCore.h>
 #import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <string.h>
 
 static UIColor *XRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
@@ -297,11 +299,21 @@ static UIButton *XQCapsuleButton(NSString *title, CGFloat x, CGFloat y, CGFloat 
     return b;
 }
 
-static void XQBuildUI(void) {
+static void XQBuildUIAttempt(void);
+
+static void XQBuildUIAttempt(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (gWin) return;
         UIWindowScene *scene = XQActiveScene();
-        if (!scene) { XQLog(@"没有可用 windowScene"); return; }
+        if (!scene) {
+            static int tries = 0;
+            tries++;
+            if (tries <= 12) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ XQBuildUIAttempt(); });
+            }
+            return;
+        }
 
         gHub = [XQHub new];
 
@@ -491,6 +503,8 @@ static void XQBuildUI(void) {
     });
 }
 
+static void XQBuildUI(void) { XQBuildUIAttempt(); }
+
 // ---------------------------------------------------------------- 参数描述
 
 static NSString *XQDescribe(char type, uint64_t v) {
@@ -640,6 +654,30 @@ static XQCreateInGroupFn gOrigCreateInGroup;
 static XQCreateFn gOrigCreate;
 static int gJSCtxSeen = 0;
 
+// dyld 的 interposing 只改写其它 image 的 bind 指针，不改符号表；
+// 因此 dlsym 拿到的仍是 JSC 的真实现，不会递归。
+static void XQResolveJSC(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+                         RTLD_LAZY);
+        if (h) {
+            gOrigCreateInGroup =
+                (XQCreateInGroupFn)dlsym(h, "JSGlobalContextCreateInGroup");
+            gOrigCreate = (XQCreateFn)dlsym(h, "JSGlobalContextCreate");
+        }
+        if (!gOrigCreateInGroup) {
+            gOrigCreateInGroup =
+                (XQCreateInGroupFn)dlsym(RTLD_DEFAULT, "JSGlobalContextCreateInGroup");
+        }
+        if (!gOrigCreate) {
+            gOrigCreate = (XQCreateFn)dlsym(RTLD_DEFAULT, "JSGlobalContextCreate");
+        }
+        NSLog(@"[XQAI] JSC 原函数解析: inGroup=%p create=%p",
+              (void *)gOrigCreateInGroup, (void *)gOrigCreate);
+    });
+}
+
 static void XQProbeJSCtx(JSGlobalContextRef ctx, const char *tag) {
     if (!ctx) return;
     static NSString *script = nil;
@@ -667,6 +705,8 @@ static void XQProbeJSCtx(JSGlobalContextRef ctx, const char *tag) {
 }
 
 static JSGlobalContextRef XQInterposeCreateInGroup(JSContextGroupRef group, JSClassRef cls) {
+    XQResolveJSC();
+    if (!gOrigCreateInGroup) return NULL;
     JSGlobalContextRef ctx = gOrigCreateInGroup(group, cls);
     if (++gJSCtxSeen <= 8) {
         XQLog(@"JSC context 创建 #%d group=%p", gJSCtxSeen, (void *)group);
@@ -676,6 +716,8 @@ static JSGlobalContextRef XQInterposeCreateInGroup(JSContextGroupRef group, JSCl
 }
 
 static JSGlobalContextRef XQInterposeCreate(JSClassRef cls) {
+    XQResolveJSC();
+    if (!gOrigCreate) return NULL;
     JSGlobalContextRef ctx = gOrigCreate(cls);
     if (++gJSCtxSeen <= 8) {
         XQLog(@"JSC context 创建 #%d (plain)", gJSCtxSeen);
