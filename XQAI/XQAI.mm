@@ -13,6 +13,7 @@
 #import <dlfcn.h>
 #import <string.h>
 #import <math.h>
+#import <stdlib.h>
 
 static UIColor *XRGB(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return [UIColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:a];
@@ -132,6 +133,11 @@ static BOOL gEngineSeen = NO;
 static CGRect gBoardRect;
 static NSString *gLastBest = nil;
 static NSString *gLastBestFEN = nil;
+static NSString *gLastPosCmd = nil;
+static NSString *gLastBestPos = nil;
+static BOOL gEngineBusy = NO;
+static NSDate *gLastGoTime = nil;
+static int gAnalyzeRetry = 0;
 static BOOL gAutoMovePending = NO;
 static BOOL gCalibrating = NO;
 static int gCalStage = 0;
@@ -153,11 +159,13 @@ static BOOL XQIsAICall(void) {
 static void XQAnalyze(NSString *fen, int depth);
 static void XQPerformMove(NSString *uci);
 static void XQSaveBoardRect(void);
+static BOOL XQDetectBoardRect(CGRect *out);
 static NSString *XQStartFEN(void);
 static NSString *XQExtractFEN(NSString *cmd);
 static void XQUpdateFEN(NSString *fen);
 
 @interface XQHub : NSObject <UIGestureRecognizerDelegate>
+- (void)startManualCal;
 @end
 
 static XQHub *gHub;
@@ -346,7 +354,8 @@ static void XQSetExpanded(BOOL on) {
         XQLog(@"[AUTO] 还没校准棋盘，先点「校准」");
         return;
     }
-    if (gLastBest.length && [gLastBestFEN isEqualToString:gLastFEN]) {
+    NSString *nowPos = gLastPosCmd.length ? gLastPosCmd : gLastFEN;
+    if (gLastBest.length && gLastBestPos.length && [gLastBestPos isEqualToString:nowPos]) {
         XQPerformMove(gLastBest);
         return;
     }
@@ -357,6 +366,34 @@ static void XQSetExpanded(BOOL on) {
 
 - (void)btnCalibrate {
     if (gCalibrating) return;
+    XQLog(@"[AUTO] 自动识别棋盘（面板短暂收起）");
+    XQSetExpanded(NO);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        CGRect r;
+        BOOL ok = XQDetectBoardRect(&r);
+        if (ok) {
+            CGFloat ratio = r.size.width / MAX(r.size.height, 1.0);
+            if (ratio < 0.60 || ratio > 1.80 || r.size.width < 150) ok = NO;
+        }
+        if (ok) {
+            gBoardRect = r;
+            XQSaveBoardRect();
+            XQLog(@"[AUTO] 自动识别成功 x=%.0f y=%.0f w=%.0f h=%.0f",
+                  r.origin.x, r.origin.y, r.size.width, r.size.height);
+            XQSetExpanded(YES);
+        } else {
+            XQLog(@"[AUTO] 自动识别失败，转手动两点校准");
+            XQSetExpanded(YES);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [self startManualCal];
+            });
+        }
+    });
+}
+
+- (void)startManualCal {
     gCalibrating = YES;
     gCalStage = 0;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -368,7 +405,8 @@ static void XQSetExpanded(BOOL on) {
         UILabel *tip = [[UILabel alloc] initWithFrame:
                         CGRectMake(0, gRoot.bounds.size.height / 2 - 70,
                                    gRoot.bounds.size.width, 40)];
-        tip.text = @"点棋盘左上角（a 列 · 黑方底线）";
+        tip.text = @"点棋盘最左上交叉点（黑方最左车的中心）";
+        tip.numberOfLines = 2;
         tip.textAlignment = NSTextAlignmentCenter;
         tip.textColor = XRGB(0, 232, 255, 1);
         tip.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
@@ -398,10 +436,19 @@ static void XQSetExpanded(BOOL on) {
 
 - (void)calTap:(UITapGestureRecognizer *)g {
     CGPoint p = [g locationInView:gRoot];
+
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(p.x - 7, p.y - 7, 14, 14)];
+    dot.backgroundColor = XRGB(0, 255, 140, 1);
+    dot.layer.cornerRadius = 7;
+    dot.layer.borderWidth = 2;
+    dot.layer.borderColor = UIColor.whiteColor.CGColor;
+    dot.userInteractionEnabled = NO;
+    if (gCalOverlay) [gCalOverlay addSubview:dot];
+
     if (gCalStage == 0) {
         gCalP1 = p;
         gCalStage = 1;
-        if (gCalTip) gCalTip.text = @"再点棋盘右下角（i 列 · 红方底线）";
+        if (gCalTip) gCalTip.text = @"再点棋盘最右下交叉点（红方最右车的中心）";
         XQLog(@"[AUTO] 左上角 (%.0f,%.0f)", p.x, p.y);
         return;
     }
@@ -409,10 +456,11 @@ static void XQSetExpanded(BOOL on) {
     CGFloat y = MIN(gCalP1.y, p.y);
     CGFloat w = fabs(p.x - gCalP1.x);
     CGFloat h = fabs(p.y - gCalP1.y);
-    if (w < 80 || h < 80) {
-        XQLog(@"[AUTO] 两点太近，重新点左上角");
+    CGFloat ratio = w / MAX(h, 1.0);
+    if (w < 150 || h < 150 || ratio < 0.60 || ratio > 1.80) {
+        XQLog(@"[AUTO] 校准不合理 w=%.0f h=%.0f 比例=%.2f，重来", w, h, ratio);
         gCalStage = 0;
-        if (gCalTip) gCalTip.text = @"点棋盘左上角（a 列 · 黑方底线）";
+        if (gCalTip) gCalTip.text = @"两点位置不对，重来：点棋盘最左上交叉点";
         return;
     }
     gBoardRect = CGRectMake(x, y, w, h);
@@ -846,6 +894,49 @@ static NSString *XQExtractFEN(NSString *cmd) {
     return [[parts subarrayWithRange:NSMakeRange(0, n)] componentsJoinedByString:@" "];
 }
 
+// getReply 返回的是 "0 info ...\n0 bestmove ...\n" 这种带槽位前缀的多行块
+static NSString *XQStripPrefix(NSString *raw) {
+    NSString *s = [raw stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length > 2) {
+        unichar c0 = [s characterAtIndex:0];
+        unichar c1 = [s characterAtIndex:1];
+        if (c0 >= '0' && c0 <= '9' && c1 == ' ') return [s substringFromIndex:2];
+    }
+    return s;
+}
+
+static NSString *XQFindBest(NSString *block) {
+    if (![block isKindOfClass:NSString.class]) return nil;
+    for (NSString *raw in [block componentsSeparatedByString:@"\n"]) {
+        NSString *line = XQStripPrefix(raw);
+        if ([line hasPrefix:@"bestmove"]) {
+            NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+            if (t.count > 1) return t[1];
+        }
+    }
+    return nil;
+}
+
+// 游戏拿到 bestmove 后，把它追加到缓存的 position 命令里，
+// 这样下一步分析用的是「AI 走完」的最新局面。
+static void XQBindBestMove(NSString *block) {
+    NSString *best = XQFindBest(block);
+    if (best.length) {
+        gEngineBusy = NO;
+        gLastGoTime = nil;
+    }
+    if (!best.length || !gLastPosCmd.length) return;
+    if ([gLastPosCmd hasSuffix:best]) return;
+    if ([gLastPosCmd rangeOfString:@" moves "].location != NSNotFound) {
+        gLastPosCmd = [gLastPosCmd stringByAppendingString:[NSString stringWithFormat:@" %@", best]];
+    } else {
+        gLastPosCmd = [gLastPosCmd stringByAppendingString:
+                       [NSString stringWithFormat:@" moves %@", best]];
+    }
+    XQLog(@"[POS] 追加 AI 着法 %@ → %lu 字符", best, (unsigned long)gLastPosCmd.length);
+}
+
 static void XQUpdateFEN(NSString *fen) {
     if (!fen.length) return;
     XQLog(@"[FEN] %@", fen);
@@ -896,6 +987,7 @@ static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString
 
         gLastBest = [best copy];
         gLastBestFEN = [fen copy];
+        gLastBestPos = [(gLastPosCmd.length ? gLastPosCmd : fen) copy];
         NSString *tag = redMate > 0 ? @"必杀" : (redMate < 0 ? @"被将死" : @"");
         XQLog(@"[AI] 深度 %d · cp %d · mate %d %@ · 最佳 %@ · 红方胜率 %.1f%%",
               depth, redCp, redMate, tag, best ?: @"--", win * 100.0);
@@ -943,6 +1035,71 @@ static void XQSaveBoardRect(void) {
                     @(gBoardRect.size.width), @(gBoardRect.size.height) ];
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:@"xq_board_rect"];
     [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+// 截游戏窗口，按木色像素找棋盘外接矩形（自动校准用）
+static BOOL XQDetectBoardRect(CGRect *out) {
+    UIWindow *win = XQGameWindow();
+    if (!win) return NO;
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithBounds:win.bounds format:fmt];
+    UIImage *img = [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [win drawViewHierarchyInRect:win.bounds afterScreenUpdates:YES];
+    }];
+    CGImageRef cg = img.CGImage;
+    if (!cg) return NO;
+
+    size_t W = CGImageGetWidth(cg), H = CGImageGetHeight(cg);
+    if (W < 60 || H < 60) return NO;
+
+    size_t bpr = W * 4;
+    uint8_t *buf = calloc(bpr * H, 1);
+    if (!buf) return NO;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(buf, W, H, 8, bpr, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(buf); return NO; }
+    CGContextTranslateCTM(ctx, 0, H);
+    CGContextScaleCTM(ctx, 1, -1);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, W, H), cg);
+    CGContextRelease(ctx);
+
+    int *rowHit = calloc(H, sizeof(int));
+    int *colHit = calloc(W, sizeof(int));
+    if (!rowHit || !colHit) { free(buf); free(rowHit); free(colHit); return NO; }
+
+    for (size_t y = 0; y < H; y++) {
+        uint8_t *p = buf + y * bpr;
+        for (size_t x = 0; x < W; x++) {
+            uint8_t R = p[x * 4], G = p[x * 4 + 1], B = p[x * 4 + 2];
+            if (R > 160 && G > 120 && B > 75 && (int)R - (int)B > 30) {
+                rowHit[y]++;
+                colHit[x]++;
+            }
+        }
+    }
+    free(buf);
+
+    size_t top = 0, bottom = 0, left = 0, right = 0;
+    BOOL hasTop = NO, hasBottom = NO, hasLeft = NO, hasRight = NO;
+    for (size_t y = 0; y < H; y++) if (rowHit[y] > W * 0.45) { top = y; hasTop = YES; break; }
+    for (size_t y = H; y-- > 0;) if (rowHit[y] > W * 0.45) { bottom = y; hasBottom = YES; break; }
+    for (size_t x = 0; x < W; x++) if (colHit[x] > H * 0.32) { left = x; hasLeft = YES; break; }
+    for (size_t x = W; x-- > 0;) if (colHit[x] > H * 0.32) { right = x; hasRight = YES; break; }
+    free(rowHit);
+    free(colHit);
+
+    if (!hasTop || !hasBottom || !hasLeft || !hasRight) return NO;
+    if (bottom <= top + 120 || right <= left + 120) return NO;
+
+    *out = CGRectMake(left, top, right - left, bottom - top);
+    return YES;
 }
 
 static BOOL XQUCIToPoints(NSString *uci, CGPoint *from, CGPoint *to) {
@@ -1031,6 +1188,22 @@ static void XQAnalyze(NSString *fen, int depth) {
         });
         return;
     }
+
+    if (gEngineBusy && gLastGoTime &&
+        [[NSDate date] timeIntervalSinceDate:gLastGoTime] < 10.0) {
+        if (gAnalyzeRetry < 6) {
+            gAnalyzeRetry++;
+            XQLog(@"[AI] 游戏引擎正在思考，1s 后重试 (%d/6)", gAnalyzeRetry);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ XQAnalyze(fen, depth); });
+        } else {
+            gAnalyzeRetry = 0;
+            XQLog(@"[AI] 引擎持续占用，放弃这轮");
+        }
+        return;
+    }
+    gAnalyzeRetry = 0;
+
     if (!fen.length) fen = XQStartFEN();
     gAnalyzing = YES;
     XQMark(@"1/5 准备分析");
@@ -1048,8 +1221,11 @@ static void XQAnalyze(NSString *fen, int depth) {
             typedef void (*XQS2)(id, SEL, int, NSString *);
             [NSThread currentThread].threadDictionary[@"xqai"] = @YES;
             XQMark(@"2/5 engineRun position");
-            ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0,
-                                 [NSString stringWithFormat:@"position fen %@", fen]);
+            NSString *posCmd = gLastPosCmd.length
+                ? gLastPosCmd
+                : [NSString stringWithFormat:@"position fen %@", fen];
+            XQLog(@"[AI] 发送 position（%lu 字符）", (unsigned long)posCmd.length);
+            ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0, posCmd);
             XQMark(@"3/5 engineRun go depth");
             ((XQS2)objc_msgSend)(cls, NSSelectorFromString(@"engineRun::"), 0,
                                  [NSString stringWithFormat:@"go depth %d", depth]);
@@ -1067,32 +1243,35 @@ static void XQAnalyze(NSString *fen, int depth) {
                     int drain = 0;
                     for (int i = 0; i < 1200; i++) {
                         if ([t0 timeIntervalSinceNow] < -25.0) break;
-                        NSString *line = ((XQS0)objc_msgSend)(c2, NSSelectorFromString(@"getReply"));
-                        if (!line.length) {
+                        NSString *block = ((XQS0)objc_msgSend)(c2, NSSelectorFromString(@"getReply"));
+                        if (!block.length) {
                             [NSThread sleepForTimeInterval:0.008];
                             continue;
                         }
-                        if (best.length) {
-                            if (++drain > 40) break;
-                            continue;
-                        }
-                        if ([line hasPrefix:@"info"]) {
-                            NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
-                            for (NSUInteger k = 0; k + 1 < t.count; k++) {
-                                if ([t[k] isEqualToString:@"depth"]) {
-                                    lastDepth = [t[k + 1] intValue];
-                                } else if ([t[k] isEqualToString:@"score"] && k + 2 < t.count) {
-                                    if ([t[k + 1] isEqualToString:@"cp"]) {
-                                        cp = [t[k + 2] intValue];
-                                        mate = 0;
-                                    } else if ([t[k + 1] isEqualToString:@"mate"]) {
-                                        mate = [t[k + 2] intValue];
+                        for (NSString *raw in [block componentsSeparatedByString:@"\n"]) {
+                            NSString *line = XQStripPrefix(raw);
+                            if (!line.length) continue;
+                            if ([line hasPrefix:@"info"]) {
+                                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                                for (NSUInteger k = 0; k + 1 < t.count; k++) {
+                                    if ([t[k] isEqualToString:@"depth"]) {
+                                        lastDepth = [t[k + 1] intValue];
+                                    } else if ([t[k] isEqualToString:@"score"] && k + 2 < t.count) {
+                                        if ([t[k + 1] isEqualToString:@"cp"]) {
+                                            cp = [t[k + 2] intValue];
+                                            mate = 0;
+                                        } else if ([t[k + 1] isEqualToString:@"mate"]) {
+                                            mate = [t[k + 2] intValue];
+                                        }
                                     }
                                 }
+                            } else if ([line hasPrefix:@"bestmove"]) {
+                                NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
+                                if (t.count > 1) best = t[1];
                             }
-                        } else if ([line hasPrefix:@"bestmove"]) {
-                            NSArray<NSString *> *t = [line componentsSeparatedByString:@" "];
-                            if (t.count > 1) best = t[1];
+                        }
+                        if (best.length) {
+                            if (++drain > 20) break;
                         }
                     }
                     [NSThread currentThread].threadDictionary[@"xqai"] = @NO;
@@ -1162,7 +1341,16 @@ static uint64_t XQHookEngineRun(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
               gTEngineRun1, XQDescribe(gTEngineRun1, a1),
               gTEngineRun2, XQDescribe(gTEngineRun2, a2));
         if (gTEngineRun2 == '@') {
-            NSString *fen = XQExtractFEN((__bridge NSString *)(void *)a2);
+            NSString *cmd = (__bridge NSString *)(void *)a2;
+            if ([cmd isKindOfClass:NSString.class] && [cmd hasPrefix:@"position "]) {
+                gLastPosCmd = [cmd copy];
+                XQLog(@"[POS] 已缓存完整局面命令（%lu 字符）", (unsigned long)cmd.length);
+            }
+            if ([cmd isKindOfClass:NSString.class] && [cmd hasPrefix:@"go "]) {
+                gEngineBusy = YES;
+                gLastGoTime = [NSDate date];
+            }
+            NSString *fen = XQExtractFEN(cmd);
             if (fen.length) XQUpdateFEN(fen);
         }
     }
@@ -1176,7 +1364,13 @@ static uint64_t XQHookRestart(id self, SEL _cmd, uint64_t a1) {
 
 static uint64_t XQHookGetReply(id self, SEL _cmd) {
     uint64_t r = ((uint64_t (*)(id, SEL))gOrigGetReply)(self, _cmd);
-    if (!XQIsAICall()) XQLog(@"HOOK +getReply(%c) => %@", gRGetReply, XQDescribe(gRGetReply, r));
+    if (!XQIsAICall()) {
+        XQLog(@"HOOK +getReply(%c) => %@", gRGetReply, XQDescribe(gRGetReply, r));
+        if (gRGetReply == '@') {
+            NSString *text = (__bridge NSString *)(void *)r;
+            if ([text isKindOfClass:NSString.class] && !gAnalyzing) XQBindBestMove(text);
+        }
+    }
     return r;
 }
 
