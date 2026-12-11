@@ -161,6 +161,13 @@ static UIView *gWinTrack;
 static UIView *gWinFill;
 static UIButton *gAutoBtn;
 static UIButton *gSideBtn;
+static UILabel *gCommentLabel;
+
+static NSMutableDictionary *gCloudCache;
+static NSMutableDictionary *gLLMCache;
+static NSString *gLastCloudPos;
+static NSString *gLastLLMPos;
+static int gLastAnalyzeDepth = 0;
 
 static BOOL XQIsAICall(void) {
     return [[[NSThread currentThread] threadDictionary][@"xqai"] boolValue];
@@ -176,6 +183,10 @@ static void XQUpdateFEN(NSString *fen);
 static void XQAutoTick(void);
 static void XQFlashBoard(void);
 static BOOL XQIsMyTurn(void);
+static NSString *XQPosToFEN(NSString *pos);
+static void XQCloudQuery(NSString *pos, NSString *best, int cp);
+static void XQLLMComment(NSString *pos, NSString *best, int cp, int mate);
+static NSString *XQLLMKey(void);
 
 @interface XQHub : NSObject <UIGestureRecognizerDelegate>
 - (void)startManualCal;
@@ -345,6 +356,77 @@ static void XQSetExpanded(BOOL on) {
 
 - (void)btnClose {
     XQSetExpanded(NO);
+}
+
+- (void)btnCloud {
+    if (!gLastPosCmd.length) {
+        XQLog(@"[云库] 还没截获局面，进一局再点");
+        return;
+    }
+    gLastCloudPos = nil;
+    XQLog(@"[云库] 查询当前局面…");
+    XQCloudQuery(gLastPosCmd, gLastBest, 0);
+}
+
+- (void)btnLLM {
+    if (!XQLLMKey().length) {
+        XQLog(@"[讲棋] 还没有 API Key，先填写");
+        [self btnLLMSettings];
+        return;
+    }
+    if (!gLastPosCmd.length) {
+        XQLog(@"[讲棋] 还没截获局面，进一局再点");
+        return;
+    }
+    gLastLLMPos = nil;
+    XQLog(@"[讲棋] 请求中…");
+    XQLLMComment(gLastPosCmd, gLastBest, 0, 0);
+}
+
+- (void)longPressLLM:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    [self btnLLMSettings];
+}
+
+- (void)btnLLMSettings {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = gWin.rootViewController;
+        if (!vc) return;
+        UIAlertController *ac = [UIAlertController
+            alertControllerWithTitle:@"AI 讲棋设置"
+                             message:@"任意 OpenAI 兼容接口（DeepSeek / OpenAI / 自建）"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"Endpoint";
+            tf.text = [ud stringForKey:@"xq_llm_url"] ?: @"https://api.deepseek.com/chat/completions";
+            tf.font = [UIFont systemFontOfSize:11];
+        }];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"Model";
+            tf.text = [ud stringForKey:@"xq_llm_model"] ?: @"deepseek-chat";
+            tf.font = [UIFont systemFontOfSize:11];
+        }];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = @"API Key";
+            tf.text = [ud stringForKey:@"xq_llm_key"] ?: @"";
+            tf.secureTextEntry = YES;
+            tf.font = [UIFont systemFontOfSize:11];
+        }];
+        [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+            [ud setObject:ac.textFields[0].text ?: @"" forKey:@"xq_llm_url"];
+            [ud setObject:ac.textFields[1].text ?: @"" forKey:@"xq_llm_model"];
+            [ud setObject:ac.textFields[2].text ?: @"" forKey:@"xq_llm_key"];
+            [ud synchronize];
+            gLLMCache = [NSMutableDictionary dictionary];
+            XQLog(@"[讲棋] 设置已保存 · endpoint=%@ · model=%@ · key=%lu 位",
+                  ac.textFields[0].text ?: @"", ac.textFields[1].text ?: @"",
+                  (unsigned long)(ac.textFields[2].text ?: @"").length);
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
 }
 
 - (void)depthChanged:(UISlider *)s {
@@ -645,7 +727,7 @@ static void XQBuildUIAttempt(void) {
         [panel.contentView.layer addSublayer:line];
 
         UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(18, 14, pw - 100, 20)];
-        title.text = @"XQAI · 智能棋辅 v9";
+        title.text = @"XQAI · 智能棋辅 v10";
         title.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightHeavy];
         title.textColor = XRGB(124, 255, 178, 1);
         [panel.contentView addSubview:title];
@@ -684,7 +766,7 @@ static void XQBuildUIAttempt(void) {
         CGFloat cw = pw - 24;
 
         // ---- 结果卡片
-        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(12, 50, cw, 86)];
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(12, 50, cw, 112)];
         card.backgroundColor = [UIColor colorWithWhite:1 alpha:0.055];
         card.layer.cornerRadius = 14;
         card.layer.borderWidth = 0.5;
@@ -752,8 +834,17 @@ static void XQBuildUIAttempt(void) {
         gWinTrack = track;
         gWinFill = fill;
 
+        // ---- 讲棋点评
+        UILabel *cm = [[UILabel alloc] initWithFrame:CGRectMake(12, 78, cw - 24, 28)];
+        cm.text = @"--";
+        cm.numberOfLines = 2;
+        cm.font = [UIFont systemFontOfSize:9.5 weight:UIFontWeightMedium];
+        cm.textColor = XRGB(170, 226, 200, 1);
+        [card addSubview:cm];
+        gCommentLabel = cm;
+
         // ---- 日志
-        CGFloat tvTop = 144;
+        CGFloat tvTop = 168;
         CGFloat tvH = ph - tvTop - 118;
         UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(12, tvTop, pw - 24, tvH)];
         tv.backgroundColor = [UIColor colorWithWhite:0 alpha:0.42];
@@ -825,16 +916,28 @@ static void XQBuildUIAttempt(void) {
 
         // ---- 底部操作
         CGFloat by = ph - 40;
-        CGFloat bw = (pw - 28 - 16) / 3.0;
-        UIButton *b1 = XQCapsuleButton(@"复制日志", 12, by, bw, 28);
-        UIButton *b2 = XQCapsuleButton(@"清空", 12 + bw + 8, by, bw, 28);
-        UIButton *b3 = XQCapsuleButton(@"收起", 12 + (bw + 8) * 2, by, bw, 28);
-        [b1 addTarget:gHub action:@selector(btnCopy) forControlEvents:UIControlEventTouchUpInside];
-        [b2 addTarget:gHub action:@selector(btnClear) forControlEvents:UIControlEventTouchUpInside];
-        [b3 addTarget:gHub action:@selector(btnClose) forControlEvents:UIControlEventTouchUpInside];
+        CGFloat bw = (pw - 24 - 18) / 4.0;
+        UIButton *b1 = XQCapsuleButton(@"云库", 12, by, bw, 28);
+        UIButton *b2 = XQCapsuleButton(@"讲棋", 12 + bw + 6, by, bw, 28);
+        UIButton *b3 = XQCapsuleButton(@"复制", 12 + (bw + 6) * 2, by, bw, 28);
+        UIButton *b4 = XQCapsuleButton(@"收起", 12 + (bw + 6) * 3, by, bw, 28);
+        b1.backgroundColor = XRGB(0, 190, 255, 0.16);
+        b1.layer.borderColor = XRGB(0, 210, 255, 0.35).CGColor;
+        b2.backgroundColor = XRGB(150, 92, 255, 0.20);
+        b2.layer.borderColor = XRGB(170, 130, 255, 0.42).CGColor;
+        [b2 setTitleColor:XRGB(220, 205, 255, 1) forState:UIControlStateNormal];
+        [b1 addTarget:gHub action:@selector(btnCloud) forControlEvents:UIControlEventTouchUpInside];
+        [b2 addTarget:gHub action:@selector(btnLLM) forControlEvents:UIControlEventTouchUpInside];
+        UILongPressGestureRecognizer *llp = [[UILongPressGestureRecognizer alloc]
+                                            initWithTarget:gHub action:@selector(longPressLLM:)];
+        llp.minimumPressDuration = 0.6;
+        [b2 addGestureRecognizer:llp];
+        [b3 addTarget:gHub action:@selector(btnCopy) forControlEvents:UIControlEventTouchUpInside];
+        [b4 addTarget:gHub action:@selector(btnClose) forControlEvents:UIControlEventTouchUpInside];
         [panel.contentView addSubview:b1];
         [panel.contentView addSubview:b2];
         [panel.contentView addSubview:b3];
+        [panel.contentView addSubview:b4];
 
         [gRoot addSubview:shadow];
         gBox = shadow;
@@ -1066,10 +1169,17 @@ static void XQPresentResult(NSString *fen, int depth, int cp, int mate, NSString
         gLastBestFEN = [fen copy];
         gLastBestPos = [(gAnalyzePos.length ? gAnalyzePos
                          : (gLastPosCmd.length ? gLastPosCmd : fen)) copy];
+        gLastAnalyzeDepth = depth;
         int myMate = (gMySide == 0) ? redMate : -redMate;
         NSString *tag = myMate > 0 ? @"必胜" : (myMate < 0 ? @"被将死" : @"");
         XQLog(@"[AI] 深度 %d · cp %d · mate %d %@ · 最佳 %@ · 我方胜率 %.1f%%",
               depth, gMySide == 0 ? redCp : -redCp, myMate, tag, best ?: @"--", mineWin * 100.0);
+
+        NSString *posForNet = gAnalyzePos.length ? gAnalyzePos : gLastPosCmd;
+        if (posForNet.length) {
+            XQCloudQuery(posForNet, best, cp);
+            XQLLMComment(posForNet, best, cp, mate);
+        }
 
         BOOL posStillCurrent = (gAnalyzePos.length && gLastPosCmd.length)
             ? [gAnalyzePos isEqualToString:gLastPosCmd]
@@ -1568,6 +1678,255 @@ static void XQAnalyze(NSString *fen, int depth) {
     });
 }
 
+// ---------------------------------------------------------------- 局面推演 / 云库 / 讲棋
+
+// 把 "position fen <开局> moves m1 m2 ..." 推演成当前局面的真实 FEN。
+// 不校验走子合法性，只做棋子搬运（含吃子），足够给云库和讲棋当输入。
+static NSString *XQPosToFEN(NSString *pos) {
+    if (![pos isKindOfClass:NSString.class] || !pos.length) return nil;
+    NSRange r = [pos rangeOfString:@"position fen "];
+    if (r.location == NSNotFound) {
+        r = [pos rangeOfString:@"fen "];
+        if (r.location == NSNotFound) return nil;
+    }
+    NSString *rest = [pos substringFromIndex:NSMaxRange(r)];
+    NSRange mv = [rest rangeOfString:@" moves "];
+    NSString *fen = (mv.location == NSNotFound) ? rest : [rest substringToIndex:mv.location];
+    NSString *moves = (mv.location == NSNotFound) ? @"" : [rest substringFromIndex:NSMaxRange(mv)];
+
+    NSArray<NSString *> *parts = [fen componentsSeparatedByString:@" "];
+    if (parts.count < 2) return nil;
+    NSArray<NSString *> *rows = [parts[0] componentsSeparatedByString:@"/"];
+    if (rows.count != 10) return nil;
+
+    char b[10][9];
+    memset(b, 0, sizeof(b));
+    for (int i = 0; i < 10; i++) {
+        int c = 0;
+        for (NSUInteger k = 0; k < rows[i].length && c < 9; k++) {
+            unichar ch = [rows[i] characterAtIndex:k];
+            if (ch >= '1' && ch <= '9') {
+                c += (int)(ch - '0');
+            } else {
+                b[i][c++] = (char)ch;
+            }
+        }
+    }
+
+    BOOL redTurn = [parts[1] isEqualToString:@"w"];
+    int moved = 0;
+    for (NSString *m in [moves componentsSeparatedByString:@" "]) {
+        if (m.length < 4) continue;
+        int c1 = [m characterAtIndex:0] - 'a';
+        int r1 = [m characterAtIndex:1] - '0';
+        int c2 = [m characterAtIndex:2] - 'a';
+        int r2 = [m characterAtIndex:3] - '0';
+        if (c1 < 0 || c1 > 8 || c2 < 0 || c2 > 8) continue;
+        if (r1 < 0 || r1 > 9 || r2 < 0 || r2 > 9) continue;
+        int y1 = 9 - r1, y2 = 9 - r2;
+        if (!b[y1][c1]) continue;
+        b[y2][c2] = b[y1][c1];
+        b[y1][c1] = 0;
+        redTurn = !redTurn;
+        moved++;
+    }
+
+    NSMutableString *out = [NSMutableString string];
+    for (int i = 0; i < 10; i++) {
+        int empty = 0;
+        for (int c = 0; c < 9; c++) {
+            if (b[i][c]) {
+                if (empty) { [out appendFormat:@"%d", empty]; empty = 0; }
+                [out appendFormat:@"%c", b[i][c]];
+            } else {
+                empty++;
+            }
+        }
+        if (empty) [out appendFormat:@"%d", empty];
+        if (i != 9) [out appendString:@"/"];
+    }
+    return [NSString stringWithFormat:@"%@ %@ - - 0 %d", out, redTurn ? @"w" : @"b", moved + 1];
+}
+
+static NSString *XQURLEncodeFEN(NSString *fen) {
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = 0; i < fen.length; i++) {
+        unichar c = [fen characterAtIndex:i];
+        if (c == '/') [s appendString:@"%2F"];
+        else if (c == ' ') [s appendString:@"%20"];
+        else [s appendFormat:@"%C", c];
+    }
+    return s;
+}
+
+static void XQSetComment(NSString *text) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gCommentLabel) return;
+        gCommentLabel.text = text.length ? text : @"--";
+    });
+}
+
+static void XQCloudQuery(NSString *pos, NSString *best, int cp) {
+    NSString *fen = XQPosToFEN(pos);
+    if (!fen.length) return;
+    if (gLastCloudPos && [gLastCloudPos isEqualToString:pos]) return;
+    gLastCloudPos = [pos copy];
+
+    if (!gCloudCache) gCloudCache = [NSMutableDictionary dictionary];
+    NSString *hit = nil;
+    @synchronized (gCloudCache) { hit = gCloudCache[fen]; }
+    if (hit.length) {
+        XQLog(@"[云库] 缓存 %@", hit);
+        return;
+    }
+
+    NSString *urlStr = [NSString stringWithFormat:
+        @"http://www.chessdb.cn/chessdb.php?action=queryall&board=%@", XQURLEncodeFEN(fen)];
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = 8.0;
+    [req setValue:@"XQAI/9 iOS" forHTTPHeaderField:@"User-Agent"];
+
+    [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            if (!data.length || err) {
+                XQLog(@"[云库] 查询失败 %@", err.localizedDescription ?: @"空响应");
+                return;
+            }
+            NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+            if (!text.length) return;
+            NSArray *rows = [text componentsSeparatedByString:@"|"];
+            NSMutableArray *moves = [NSMutableArray array];
+            for (NSString *row in rows) {
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                for (NSString *kv in [row componentsSeparatedByString:@","]) {
+                    NSRange c = [kv rangeOfString:@":"];
+                    if (c.location == NSNotFound) continue;
+                    d[[kv substringToIndex:c.location]] = [kv substringFromIndex:c.location + 1];
+                }
+                if (d[@"move"]) [moves addObject:d];
+            }
+            if (!moves.count) {
+                XQLog(@"[云库] 该局面无库着");
+                return;
+            }
+            [moves sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                int ra = [a[@"rank"] intValue], rb = [b[@"rank"] intValue];
+                int sa = [a[@"score"] intValue], sb = [b[@"score"] intValue];
+                if (ra != rb) return ra > rb ? NSOrderedAscending : NSOrderedDescending;
+                if (sa != sb) return sa > sb ? NSOrderedAscending : NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            NSMutableArray *top = [NSMutableArray array];
+            for (int i = 0; i < 3 && i < (int)moves.count; i++) {
+                NSDictionary *d = moves[i];
+                [top addObject:[NSString stringWithFormat:@"%@(%@)", d[@"move"], d[@"score"]]];
+            }
+            NSDictionary *d0 = moves[0];
+            NSString *line = [NSString stringWithFormat:@"%@ · 库胜率%@%% · 备选 %@",
+                              d0[@"move"], d0[@"winrate"] ?: @"?", [top componentsJoinedByString:@" "]];
+            @synchronized (gCloudCache) { gCloudCache[fen] = line; }
+            XQLog(@"[云库] %@", line);
+            if (best.length && ![best isEqualToString:d0[@"move"]]) {
+                XQLog(@"[云库] 引擎 %@ 与云库首选不一致，云库 score=%@ 本地 cp=%d", best, d0[@"score"], cp);
+            }
+        }].resume;
+}
+
+static NSString *XQLLMKey(void) {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_llm_key"];
+}
+
+static void XQLLMComment(NSString *pos, NSString *best, int cp, int mate) {
+    NSString *key = XQLLMKey();
+    if (!key.length) {
+        static int warned = 0;
+        if (warned++ == 0) XQLog(@"[讲棋] 未配置 API Key：长按「讲棋」按钮填写");
+        return;
+    }
+    if (gLastLLMPos && [gLastLLMPos isEqualToString:pos]) return;
+    gLastLLMPos = [pos copy];
+
+    NSString *fen = XQPosToFEN(pos);
+    if (!fen.length) return;
+    if (!gLLMCache) gLLMCache = [NSMutableDictionary dictionary];
+    NSString *hit = nil;
+    @synchronized (gLLMCache) { hit = gLLMCache[fen]; }
+    if (hit.length) {
+        XQSetComment(hit);
+        XQLog(@"[讲棋] 缓存：%@", hit);
+        return;
+    }
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    NSString *endpoint = [ud stringForKey:@"xq_llm_url"];
+    if (!endpoint.length) endpoint = @"https://api.deepseek.com/chat/completions";
+    NSString *model = [ud stringForKey:@"xq_llm_model"];
+    if (!model.length) model = @"deepseek-chat";
+
+    NSString *side = (gMySide == 0) ? @"红" : @"黑";
+    NSString *user = [NSString stringWithFormat:
+        @"中国象棋。当前局面 FEN：%@\n我方执%@。引擎最优着法 %@（%d 层，评分 %d%s）。\n"
+         "请用三句话讲棋，每句 30 字内：1) 这步的意图；2) 对方最狠的反击点；3) 我方接下来两手的计划。"
+         "只输出三句中文，不要坐标表、不要标题、不要 markdown。",
+        fen, side, best ?: @"--", gLastAnalyzeDepth, cp,
+        mate != 0 ? "，有杀" : @""];
+
+    NSDictionary *body = @{
+        @"model": model,
+        @"messages": @[
+            @{ @"role": @"system", @"content": @"你是中国象棋职业教练，说话短、准、落地，不用客套话。" },
+            @{ @"role": @"user", @"content": user },
+        ],
+        @"temperature": @0.35,
+        @"max_tokens": @260,
+    };
+    NSError *je = nil;
+    NSData *jb = [NSJSONSerialization dataWithJSONObject:body options:0 error:&je];
+    if (!jb) { XQLog(@"[讲棋] 请求构造失败 %@", je.localizedDescription); return; }
+
+    NSURL *url = [NSURL URLWithString:endpoint];
+    if (!url) { XQLog(@"[讲棋] endpoint 非法"); return; }
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 25.0;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    [req setValue:[NSString stringWithFormat:@"Bearer %@", key] forHTTPHeaderField:@"Authorization"];
+    req.HTTPBody = jb;
+
+    [[NSURLSession sharedSession] dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            if (err || !data.length) {
+                XQLog(@"[讲棋] 请求失败 %@", err.localizedDescription ?: @"空响应");
+                return;
+            }
+            NSError *pe = nil;
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&pe];
+            if (![obj isKindOfClass:NSDictionary.class]) {
+                XQLog(@"[讲棋] 返回非 JSON");
+                return;
+            }
+            NSString *content = nil;
+            id choices = obj[@"choices"];
+            if ([choices isKindOfClass:NSArray.class] && [choices count]) {
+                id msg = choices[0][@"message"];
+                if ([msg isKindOfClass:NSDictionary.class]) content = msg[@"content"];
+            }
+            if (!content.length) {
+                XQLog(@"[讲棋] 无内容 %@", obj[@"error"] ?: @"");
+                return;
+            }
+            content = [content stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            content = [content stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            if (content.length > 200) content = [content substringToIndex:200];
+            @synchronized (gLLMCache) { gLLMCache[fen] = content; }
+            XQSetComment(content);
+            XQLog(@"[讲棋] %@", content);
+        }].resume;
+}
+
 // ---------------------------------------------------------------- IosPikafish hook
 
 static IMP gOrigStartEngine;
@@ -1800,7 +2159,7 @@ static void XQEntry(void) {
                    dispatch_get_main_queue(), ^{
         XQLoadBoardRect();
         XQBuildUI();
-        XQLog(@"XQAI v9 启动 · 自动连下就绪");
+        XQLog(@"XQAI v10 启动 · 云库 / 讲棋已接入");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
         NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
         if (last.length) {
