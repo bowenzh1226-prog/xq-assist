@@ -1337,6 +1337,18 @@ static void XQTapAt(CGPoint pt) {
 }
 
 static void XQPerformMove(NSString *uci) {
+    uci = [uci lowercaseString];
+    if (uci.length != 4) {
+        XQLog(@"[AUTO] 着法异常「%@」，跳过", uci ?: @"");
+        return;
+    }
+    unichar c0 = [uci characterAtIndex:0], c1 = [uci characterAtIndex:1];
+    unichar c2 = [uci characterAtIndex:2], c3 = [uci characterAtIndex:3];
+    if (c0 < 'a' || c0 > 'i' || c1 < '0' || c1 > '9' ||
+        c2 < 'a' || c2 > 'i' || c3 < '0' || c3 > '9') {
+        XQLog(@"[AUTO] 着法格式非法「%@」，跳过", uci);
+        return;
+    }
     CGPoint a, b;
     if (!XQUCIToPoints(uci, &a, &b)) {
         XQLog(@"[AUTO] 无法解析 %@（棋盘未校准）", uci);
@@ -1752,7 +1764,7 @@ static JSGlobalContextRef XQInterposeCreateInGroup(JSContextGroupRef group, JSCl
     XQResolveJSC();
     if (!gOrigCreateInGroup) return NULL;
     JSGlobalContextRef ctx = gOrigCreateInGroup(group, cls);
-    if (++gJSCtxSeen <= 8) {
+    if (++gJSCtxSeen <= 1) {
         XQLog(@"JSC context 创建 #%d group=%p", gJSCtxSeen, (void *)group);
         XQProbeJSCtx(ctx, "inGroup");
     }
@@ -1763,7 +1775,7 @@ static JSGlobalContextRef XQInterposeCreate(JSClassRef cls) {
     XQResolveJSC();
     if (!gOrigCreate) return NULL;
     JSGlobalContextRef ctx = gOrigCreate(cls);
-    if (++gJSCtxSeen <= 8) {
+    if (++gJSCtxSeen <= 1) {
         XQLog(@"JSC context 创建 #%d (plain)", gJSCtxSeen);
         XQProbeJSCtx(ctx, "plain");
     }
@@ -1788,7 +1800,7 @@ static void XQEntry(void) {
                    dispatch_get_main_queue(), ^{
         XQLoadBoardRect();
         XQBuildUI();
-        XQLog(@"XQAI v3 启动 · 引擎分析");
+        XQLog(@"XQAI v9 启动 · 自动连下就绪");
         XQLog(@"bundle=%@", NSBundle.mainBundle.bundleIdentifier);
         NSString *last = [[NSUserDefaults standardUserDefaults] stringForKey:@"xq_last_step"];
         if (last.length) {
