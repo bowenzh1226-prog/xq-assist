@@ -28,6 +28,7 @@ enum SharedStore {
 
 enum DarwinNotify {
     static let name = "com.xq.assist.newfen"
+    static let notificationName = CFNotificationName(rawValue: name as CFString)
 
     private static let callback: CFNotificationCallback = { _, _, _, _, _ in
         DispatchQueue.main.async {
@@ -40,7 +41,7 @@ enum DarwinNotify {
             CFNotificationCenterGetDarwinNotifyCenter(),
             nil,
             callback,
-            name as CFString,
+            notificationName,
             nil,
             .deliverImmediately
         )
@@ -49,7 +50,7 @@ enum DarwinNotify {
     static func post() {
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
-            name as CFString,
+            notificationName,
             nil,
             nil,
             true
