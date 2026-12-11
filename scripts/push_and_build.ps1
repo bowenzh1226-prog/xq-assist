@@ -46,7 +46,13 @@ git add -A
 git -c user.name="xq-assist" -c user.email="xq@local" commit -m "xq-assist" 2>$null | Out-Null
 git remote remove origin 2>$null | Out-Null
 git remote add origin "https://x-access-token:$Token@github.com/$Owner/$RepoName.git"
-git push -u origin main --force | Out-Null
+git push -u origin main --force
+if ($LASTEXITCODE -ne 0) {
+    Write-Host ""
+    Write-Host "推送被拒。最常见原因：token 只有 repo 权限，没有 workflow 权限。"
+    Write-Host "去 https://github.com/settings/tokens 勾上 repo + workflow 两个框，重新生成再跑。"
+    exit 1
+}
 Write-Host "      已推送"
 
 Write-Host "[4/6] 触发 build-ipa"
