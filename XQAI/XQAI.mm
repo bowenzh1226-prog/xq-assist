@@ -474,12 +474,12 @@ static void XQBuildUIAttempt(void) {
         cap1.textColor = [UIColor colorWithWhite:1 alpha:0.45];
         [card addSubview:cap1];
 
-        UILabel *win = [[UILabel alloc] initWithFrame:CGRectMake(12, 21, 112, 34)];
-        win.text = @"--";
-        win.font = [UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightHeavy];
-        win.textColor = XRGB(0, 232, 255, 1);
-        [card addSubview:win];
-        gWinValue = win;
+        UILabel *winLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 21, 112, 34)];
+        winLbl.text = @"--";
+        winLbl.font = [UIFont monospacedSystemFontOfSize:25 weight:UIFontWeightHeavy];
+        winLbl.textColor = XRGB(0, 232, 255, 1);
+        [card addSubview:winLbl];
+        gWinValue = winLbl;
 
         UILabel *cap2 = [[UILabel alloc] initWithFrame:CGRectMake(128, 8, 90, 13)];
         cap2.text = @"最佳着法";
